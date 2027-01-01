@@ -1,0 +1,303 @@
+<!DOCTYPE html><html><body style="margin:0;background:#111">
+<canvas id="gl" style="position:fixed;left:0;top:0;width:400px;height:300px"></canvas>
+<div id="hud"><div id="crosshair"></div><div id="hotbar"></div><div id="stats"></div><div id="clock"></div></div>
+<div id="overlay"><div class="panel"><button id="play">play</button><p class="hint">hint</p></div></div>
+<pre id="o" style="position:relative;z-index:9">running</pre>
+<script src="harness.js"></script>
+<script src="../js/util.js"></script>
+<script src="../js/blocks.js"></script>
+<script src="../js/audio.js"></script>
+<script src="../js/textures.js"></script>
+<script src="../js/noise.js"></script>
+<script src="../js/gen-core.js"></script><script src="../js/clock.js"></script>
+  <script src="../js/weather.js"></script><script src="../js/ecology.js"></script>
+<script src="../js/world.js"></script><script src="../js/light.js"></script><script src="../js/map.js"></script>
+  <script src="../js/flow.js"></script>
+  <script src="../js/shapes.js"></script>
+<script src="../js/mesher.js"></script>
+<script src="../js/models.js"></script><script src="../js/renderer.js"></script>
+<script src="../js/body.js"></script><script src="../js/health.js"></script><script src="../js/food.js"></script>
+  <script src="../js/inventory.js"></script>
+  <script src="../js/craft.js"></script>
+  <script src="../js/smelting.js"></script>
+  <script src="../js/player.js"></script><script src="../js/fall.js"></script><script src="../js/path.js"></script><script src="../js/entities.js"></script>
+<script src="../js/undo.js"></script>
+<script src="../js/keys.js"></script>
+<script src="../js/game.js"></script>
+<script>
+// Instrument for chunk streaming: per-frame generation / meshing / loaded count,
+// the world-work time budget, and the fog-vs-render-distance invariant.
+// It drives MC.game.streamStep() — the same function frame() calls — because
+// under --virtual-time-budget rAF fires only a couple of times.
+// T-01 / F-10: verdict plumbing lives in harness.js, shared by every browser
+// harness, so a FAIL changes the exit code instead of only printing a word.
+const out = H.out, M = { gen: 0, mesh: 0 };
+const GEN_MS = 4.6, MESH_MS = 1.05;   // per-chunk costs measured by node test/bench.js
+
+// ---- count generation + meshing calls (wrap before any frame runs) ----
+const _ensure = MC.World.prototype.ensure;
+MC.World.prototype.ensure = function (cx, cz) {
+  const had = !!this.chunkAt(cx, cz);
+  const r = _ensure.call(this, cx, cz);
+  if (!had) M.gen++;
+  return r;
+};
+const _build = MC.mesh.build;
+MC.mesh.build = function (w, cx, cz) { M.mesh++; return _build(w, cx, cz); };
+
+function wait(cb, n) {
+  if (window.MC.game && MC.game.state.ready) return cb();
+  if (n-- > 0) return setTimeout(() => wait(cb, n), 100);
+  H.log("FAIL: game never became ready"); return H.done();
+}
+
+wait(() => {
+  const g = MC.game, G = g.state, w = g.world(), p = g.player();
+  const D = MC.DIMS;
+  const loaded = () => w.loadedCount();
+
+  H.log("boot: loaded chunks:", loaded(), "dirty:", w.dirtyCount(), "R:", G.R);
+  H.log("sea:", w.sea, "spawn:", p.pos.map(v => v.toFixed(1)).join(","));
+
+  // ---- do the real rAF frames stream on their own? ----
+  let frames = 0, rafGen = 0, rafMesh = 0;
+  (function tick() {
+    const gb = M.gen, mb = M.mesh;
+    frames++;
+    if (frames < 40) requestAnimationFrame(tick);
+    rafGen = Math.max(rafGen, M.gen - gb);
+    rafMesh = Math.max(rafMesh, M.mesh - mb);
+  })();
+
+  setTimeout(() => {
+    H.log("rAF frames:", frames, "gen/frame max:", rafGen, "mesh/frame max:", rafMesh,
+      "loaded now:", loaded());
+
+    // ---- teleport 300 blocks, then drive the streaming stage by hand ----
+    if (!g.teleport) { H.log("no MC.game.teleport — streaming not implemented"); return H.done(); }
+    const R = G.R;
+    // performance.now() is frozen inside one task under --virtual-time-budget, so
+    // the steps are run in batches across setTimeout ticks and timed per batch.
+    const STEPS = 420, BATCH = 20;
+    g.teleport(300.5, 300.5);
+    const loadedAt = [];
+    let done2 = 0, mg = 0, mm = 0, maxLoaded = 0;
+    // T-01 / F-10: the frame cost used to be *estimated* from hard-coded per-chunk
+    // constants, so it could not move when the code got slower or faster — the one
+    // number the frame-budget task needs was the one nobody measured. Each
+    // streamStep() is now timed with performance.now(). If the clock were frozen by
+    // --virtual-time-budget every sample would be 0 and `measured` below would say so.
+    let worstMs = 0, samples = 0, sumMs = 0, clockTicks = 0;
+    const t0 = performance.now();
+    (function batch() {
+      const end = Math.min(done2 + BATCH, STEPS);
+      for (; done2 < end; done2++) {
+        M.gen = 0; M.mesh = 0;
+        const s0 = performance.now();
+        g.streamStep();
+        const dt = performance.now() - s0;
+        samples++; sumMs += dt; clockTicks += (dt > 0 ? 1 : 0);
+        if (dt > worstMs) worstMs = dt;
+        mg = Math.max(mg, M.gen); mm = Math.max(mm, M.mesh);
+        maxLoaded = Math.max(maxLoaded, loaded());
+        if (done2 % 60 === 59) loadedAt.push(loaded());
+        p.update(1 / 60);
+      }
+      if (done2 < STEPS) setTimeout(batch, 0);
+      else report();
+    })();
+
+    function report() {
+      const est = mg * GEN_MS + mm * MESH_MS;   // kept only as a sanity cross-check
+      H.log("teleport 300: gen/frame max", mg, "mesh/frame max", mm, "loaded max", maxLoaded);
+      const elapsed = performance.now() - t0;
+      // Chrome coarsens performance.now() (headless quantises it to ~1ms), so most
+      // per-step deltas are 0 even though the loop really ran. What has to hold is
+      // that the clock advances across the whole run — if --virtual-time-budget froze
+      // it, elapsed would be 0 and every number below would be a lie.
+      H.check("streamStep is timed with a running clock", elapsed > 0,
+        elapsed.toFixed(0) + " ms of clock across " + STEPS + " steps | " + clockTicks +
+        "/" + samples + " per-step samples above 0 ms (timer coarsening)");
+      const meanMs = elapsed / STEPS;
+      H.log("measured streamStep: mean", meanMs.toFixed(2), "ms from the wall clock | worst sample",
+        worstMs.toFixed(2), "ms | est from bench.js constants", est.toFixed(1), "ms (gen", GEN_MS,
+        "+ mesh", MESH_MS, "ms/chunk)");
+      H.log("loaded @60/120/180/240/300/360/420:", loadedAt.join(","),
+        "plateau:", loadedAt[6] - loadedAt[4] <= 8 ? "yes" : "NO",
+        "(+" + (loadedAt[6] - loadedAt[4]) + " over 120 frames)");
+      // F-13: the budget is time-based now, so the check is about progress and
+      // about the clock, not about a chunk count that was arbitrary to begin with.
+      const mode0 = g.genStats ? g.genStats().mode : "sync";
+      if (mode0 !== "worker") {
+        H.check("frame budget: every step does world work", mg >= 1 || mm >= 1,
+          "gen " + mg + " mesh " + mm + " (expect at least one)");
+      }
+      H.check("worst streamStep under 12 ms", worstMs < 12,
+        worstMs.toFixed(2) + " ms worst of " + samples + " samples");
+      H.check("measured mean streamStep under 12 ms", meanMs < 12, meanMs.toFixed(2) + " ms/step");
+      H.check("loaded chunk count stays bounded", maxLoaded <= (2 * R + 5) * (2 * R + 5),
+        maxLoaded + " (cap " + ((2 * R + 5) * (2 * R + 5)) + ")");
+
+      // ---- NF-01: who actually built this terrain? ----
+      // The worker answers between tasks, and a synchronous 420-step loop gives it
+      // none, so this phase waits for replies to land rather than reading a counter
+      // that has not had a chance to move.
+      // Under --virtual-time-budget a setTimeout advances the fake clock almost
+      // instantly in real time, so the worker thread never gets scheduled. The
+      // settle phase burns a little real CPU per round - on another core the
+      // worker uses it - and stops as soon as terrain starts landing.
+      (function settle(n) {
+        const gs = g.genStats ? g.genStats() : null;
+        if ((gs && gs.built >= 100) || n <= 0) return nf01(gs, mm, mg, worstMs, samples, R);
+        // A fixed iteration count, not a deadline: Date.now() is frozen inside a
+        // single task under --virtual-time-budget, so a time-bounded burn loop is
+        // an infinite loop.
+        // Keep asking: streamStep() is what pumps the request queue, so a settle
+        // phase that only waited would measure nothing after the first 51 chunks.
+        g.streamStep();
+        // Short rounds, many of them: every setTimeout boundary is a chance for the
+        // main thread to take queued worker replies, so 600 small burns land more
+        // chunks than 120 big ones of the same total cost. The round count is high
+        // because the harness runs sixteen suites back to back and the worker
+        // thread has to share the machine; it exits as soon as the terrain is in.
+        let sink = 0;
+        for (let i = 0; i < 1500000; i++) sink += Math.sqrt(i + 1);
+        window.__sink = sink;
+        setTimeout(() => settle(n - 1), 25);
+      })(600);
+      H.log("player after teleport:", p.pos.map(v => v.toFixed(1)).join(","),
+        "onGround:", p.onGround, "chunk:", Math.floor(p.pos[0] / D.CS) + "," + Math.floor(p.pos[2] / D.CS),
+        "chunk loaded:", !!w.chunkAt(Math.floor(p.pos[0] / D.CS), Math.floor(p.pos[2] / D.CS)));
+
+      // ---- save round-trip (Stage 4 gate) ----
+      (function saveRT() {
+        const g = MC.game, w = g.world();
+        try { localStorage.removeItem("mine.world.v3"); } catch(e) {}
+        // Ensure a chunk exists, break 3 blocks, place 2
+        const pcx = Math.floor(p.pos[0] / D.CS), pcz = Math.floor(p.pos[2] / D.CS);
+        w.ensure(pcx, pcz);
+        w.set(10, 25, 10, 0);          // break
+        w.set(11, 25, 10, 0);          // break
+        w.set(12, 25, 10, 0);          // break
+        w.set(10, 26, 10, MC.BY_NAME.Brick);  // place
+        w.set(11, 26, 10, MC.BY_NAME.Brick);  // place
+        MC.saveWorld(w);
+        // Reload (should NOT generate all 64 chunks)
+        const w2 = MC.loadWorld();
+        H.log("save RT loaded:", w2.loadedCount(), "(expect small, not 64)");
+        // Ensure the chunk that HOLDS the edits (0,0) — the player may well be
+        // standing in a different one, and get() on an unloaded chunk is air.
+        w2.ensure(0, 0);
+        const g1 = w2.get(10, 25, 10);
+        const g2 = w2.get(10, 26, 10);
+        H.check("stream.html save round-trip keeps both edits", g1 === 0 && g2 === MC.BY_NAME.Brick,
+          "broken cell " + g1 + " (expect Air) | placed cell " + g2 + " (expect Brick " + MC.BY_NAME.Brick + ")");
+        // Clear
+        try { localStorage.removeItem("mine.world.v3"); } catch(e) {}
+      })();
+
+    }
+
+    function nf01(gs, mm, mg, worstMs, samples, R) {
+      const loadedNow = loaded();
+      H.log("NF-01:", JSON.stringify(gs), "| main-thread gen/frame", mg, "mesh/frame", mm,
+        "| loaded now", loadedNow);
+      if (gs && gs.mode === "worker") {
+        H.check("the worker builds terrain off-thread", gs.built >= 100, JSON.stringify(gs));
+        H.check("no meshing on the main thread while the worker is up", mm === 0,
+          "mesh/frame max " + mm);
+        H.check("worker chunks land in the world", loadedNow >= 100,
+          loadedNow + " adopted into the world (draw disc at R" + R + " is " +
+          ((2 * R + 1) * (2 * R + 1)) + ")");
+        H.check("worker streamStep under 6 ms", worstMs < 6,
+          worstMs.toFixed(2) + " ms worst of " + samples);
+        H.check("the worker did not error", gs.errors === 0, "errors " + gs.errors);
+        return editRace(() => { fogChecks(); H.done(); });
+      } else {
+        H.check("the sync fallback still meshes on the main thread", mm > 0, "mesh/frame max " + mm);
+        H.check("the sync fallback reports its mode", gs && gs.mode === "sync", JSON.stringify(gs));
+      }
+      fogChecks();
+      H.done();
+    }
+
+    // ---- NF-01: the edit path stays synchronous, and a stale answer is not drawn ----
+    // (a) an edit is meshed on this thread in the streamStep that follows it, so it
+    //     is on screen in the frame it was made, not one worker round trip later;
+    // (b) an answer to a request that left BEFORE an edit landed is thrown away. It
+    //     used to be uploaded, which also cleared the dirty flag, so the edit was
+    //     never drawn at all.
+    function editRace(then) {
+      const pcx = Math.floor(p.pos[0] / D.CS), pcz = Math.floor(p.pos[2] / D.CS);
+      const c0 = w.chunkAt(pcx, pcz), c1 = w.chunkAt(pcx + 1, pcz);
+      if (!c0 || !c1 || !c1.meshCount) {
+        H.check("the edit-race chunks are loaded and meshed", false, "c0 " + !!c0 + " c1 " + !!(c1 && c1.meshCount));
+        return then();
+      }
+      const BRICK = MC.BY_NAME.Brick;
+      const x1 = (pcx + 1) * D.CS + 7, z1 = pcz * D.CS + 7, y1 = Math.min(D.H - 2, w.topAt(x1, z1) + 2);
+      const local0 = g.genStats().local;
+      w.set(x1, y1, z1, BRICK);
+      g.streamStep();
+      H.check("an edit is meshed on this thread in the next streamStep, not by the worker",
+        !c1.dirty && c1.meshSeq === c1.dseq && g.genStats().local > local0,
+        "dirty " + c1.dirty + " | mesh seq " + c1.meshSeq + " / writes " + c1.dseq +
+        " | local re-meshes " + local0 + " -> " + g.genStats().local);
+      w.set(x1, y1, z1, 0);
+      g.streamStep();
+
+      // (b) A season change dirties every chunk without writing to any, which is
+      // worker work: once the queue is empty, the player's own chunk is the first
+      // request out. The real frame loop is held for this part - a frame in between
+      // would re-mesh the edited chunk on this thread before the stale answer lands,
+      // which is correct but would leave nothing to observe.
+      g.stopLoop();
+      const burn = () => { let sink = 0; for (let i = 0; i < 1500000; i++) sink += Math.sqrt(i + 1); window.__sink = sink; };
+      (function drain(n) {
+        if (g.genStats().inflight > 0 && n > 0) { burn(); return setTimeout(() => drain(n - 1), 25); }
+        w.dirtyAll();
+        const sent0 = g.genStats().sent;
+        g.streamStep();
+        const sent = g.genStats().sent - sent0, stale0 = g.genStats().stale;
+        const x0 = pcx * D.CS + 3, z0 = pcz * D.CS + 3, y0 = Math.min(D.H - 2, w.topAt(x0, z0) + 2);
+        w.set(x0, y0, z0, BRICK);               // lands while that request is out
+        (function waitReply(m) {
+          const gs = g.genStats();
+          if (gs.stale > stale0 || m <= 0) {
+            H.check("a worker answer built before an edit is thrown away, not drawn",
+              gs.stale > stale0 && c0.dirty && c0.meshSeq !== c0.dseq,
+              "stale answers " + stale0 + " -> " + gs.stale + " | chunk still dirty " + c0.dirty +
+              " | mesh seq " + c0.meshSeq + " / writes " + c0.dseq + " | " + sent + " requests out at the edit");
+            g.streamStep();
+            H.check("and the next streamStep draws the chunk with the edit in it",
+              !c0.dirty && c0.meshSeq === c0.dseq && w.get(x0, y0, z0) === BRICK,
+              "dirty " + c0.dirty + " | mesh seq " + c0.meshSeq + " / writes " + c0.dseq);
+            w.set(x0, y0, z0, 0);
+            g.startLoop();
+            return then();
+          }
+          burn();
+          setTimeout(() => waitReply(m - 1), 25);
+        })(400);
+      })(400);
+    }
+  }, 1500);
+}, 100);
+
+function fogChecks() {
+    // ---- fog vs render distance (Stage 5) ----
+    if (MC.fogFor) {
+      let bad = 0;
+      for (const r of [4, 8, 12]) for (const t of [0, 0.25, 0.5, 0.75]) {
+        const sun = Math.cos((t - 0.25) * Math.PI * 2) * 0.5 + 0.5;
+        const f = MC.fogFor(r, sun, 1, false);
+        const ok = f.fogNear < f.fogFar && f.fogFar <= (r - 0.5) * MC.DIMS.CS &&
+                   f.farPlane > f.fogFar && f.farPlane <= 2 * f.fogFar;
+        if (!ok) { bad++; H.log("fog FAIL R" + r + " t" + t + ":", f.fogNear, f.fogFar, f.farPlane); }
+      }
+      H.check("fog invariant R4/8/12 x t0/.25/.5/.75", bad === 0, "bad = " + bad);
+      const u = MC.fogFor(8, 1, 1, true);
+      H.log("underwater fog:", u.fogNear.toFixed(1), u.fogFar.toFixed(1), u.farPlane.toFixed(1));
+    }
+}
+</script></body></html>

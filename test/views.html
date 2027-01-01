@@ -1,0 +1,209 @@
+<!DOCTYPE html><html><body style="margin:0;background:#111;font:12px/1.4 ui-monospace,Menlo,monospace;color:#cfd6e4">
+<style>
+  .v { display: inline-block; margin: 2px; vertical-align: top; }
+  .cap { padding: 2px 4px; color: #cfd6e4; }
+</style>
+<div class="v"><canvas id="a" width="440" height="220"></canvas><div class="cap" id="ca"></div></div>
+<div class="v"><canvas id="b" width="440" height="220"></canvas><div class="cap" id="cb"></div></div>
+<div class="v"><canvas id="c" width="440" height="220"></canvas><div class="cap" id="cc"></div></div>
+<div class="v"><canvas id="d" width="440" height="220"></canvas><div class="cap" id="cd"></div></div>
+<pre id="o" style="white-space:pre-wrap;margin:6px 0"></pre>
+<script src="harness.js"></script>
+<script src="../js/util.js"></script>
+<script src="../js/blocks.js"></script>
+<script src="../js/audio.js"></script>
+<script src="../js/textures.js"></script>
+<script src="../js/noise.js"></script>
+<script src="../js/gen-core.js"></script><script src="../js/clock.js"></script>
+  <script src="../js/weather.js"></script><script src="../js/ecology.js"></script>
+<script src="../js/world.js"></script><script src="../js/light.js"></script><script src="../js/shapes.js"></script>
+<script src="../js/mesher.js"></script>
+<script src="../js/models.js"></script><script src="../js/renderer.js"></script>
+<script>
+MC.textures.build();
+const q = new URLSearchParams(location.search);
+const w = new MC.World(Number(q.get("seed")) || 4242);
+const day = { sky: [0.53, 0.72, 0.92], light: [1, 0.98, 0.94], fogNear: 40, fogFar: 118 };
+const night = { sky: [0.05, 0.07, 0.12], light: [0.34, 0.4, 0.58], fogNear: 30, fogFar: 90 };
+const s = w.spawn();
+const ids = ["a", "b", "c", "d"];
+let views;
+if (q.get("mode") === "biome") {
+  // Tier 3 Stage 4: one frame per biome, each standing where that biome meets a
+  // different one and looking at the border, so both palettes are in the shot.
+  // The search is a fixed spiral over columns, so the framing is a function of
+  // the seed alone — the same seed frames the same two biomes every run.
+  const names = MC.BIOMES.names;
+  views = [];
+  for (let id = 0; id < 4; id++) {
+    let spot = null;
+    // stay inside the 8x8 chunk map this harness generates (-64..63), or the
+    // camera would look at ungenerated air
+    for (let r = 2; r <= 40 && !spot; r++) {
+      for (let a = 0; a < 32 && !spot; a++) {
+        const th0 = a / 32 * Math.PI * 2;
+        const x = Math.round(Math.cos(th0) * r), z = Math.round(Math.sin(th0) * r);
+        if (w.biomeAt(x, z).id !== id || w.colHeight(x, z) <= w.sea + 2) continue;
+        for (let d = 0; d < 16; d++) {
+          const th = d / 16 * Math.PI * 2;
+          const tx = Math.round(x + Math.cos(th) * 20), tz = Math.round(z + Math.sin(th) * 20);
+          if (Math.abs(tx) > 58 || Math.abs(tz) > 58) continue;
+          const o = w.biomeAt(tx, tz);
+          if (o.id !== id && w.colHeight(tx, tz) > w.sea + 1) {
+            // forward = (-sin yaw, -cos yaw), so the yaw that looks along (dx,dz)
+            spot = { x, z, yaw: Math.atan2(-Math.cos(th), -Math.sin(th)), other: o.name };
+            break;
+          }
+        }
+      }
+    }
+    if (!spot) spot = { x: 0, z: 0, yaw: 0.7, other: "none found" };
+    const h = w.colHeight(spot.x, spot.z);
+    views.push({ x: spot.x + 0.5, y: h + 2.6, z: spot.z + 0.5, pitch: -0.16,
+      yaw: spot.yaw, env: day, cap: names[id] + " looking at " + spot.other });
+  }
+} else if (q.get("mode") === "season") {
+  // NF-38: the same camera in each of the four seasons. The env is held identical
+  // on purpose - anything that changes between these frames is the season, not the
+  // light. The atlas is re-tinted per view, and the world's day is set before the
+  // mesh so the mesher's frost mask agrees with the paint.
+  views = [];
+  for (let k = 0; k < 4; k++) {
+    views.push({ x: s.x, y: s.y + 1.6, z: s.z, pitch: -0.12, yaw: 0.7, env: day,
+      day: k * MC.seasonDays(), season: MC.seasonOf(k * MC.seasonDays()) });
+  }
+} else if (q.get("mode") === "moon") {
+  // NF-40: the same frame at midnight under a new moon and under a full one. The
+  // ambient uniform is identical in both (that is what game.js does at midnight);
+  // the only thing that moves is how much of the sky light in each vertex survives,
+  // and the floor under it.
+  const midnight = dayN => (MC.sunset(dayN) + (1 - MC.dayLength(dayN)) / 2) % 1;
+  const moonEnv = dayN => {
+    const t = midnight(dayN);
+    const pal = { zenith: [0, 0, 0], horizon: [0, 0, 0], ground: [0, 0, 0], glow: 0 };
+    MC.skyPalette(dayN, t, pal);
+    const dl = MC.dayLight(dayN, t, 0);
+    return { sky: [0.05, 0.07, 0.12], light: [0.34, 0.40, 0.58], fogNear: 30, fogFar: 90,
+      zenith: pal.zenith, horizon: pal.horizon, ground: pal.ground, glow: pal.glow,
+      sunDir: [0, 1, 0], sunTint: [1, 0.55, 0.30],
+      dayLight: dl, floor: 0.10 + 0.16667 * dl };
+  };
+  views = [
+    { x: s.x, y: s.y + 1.6, z: s.z, pitch: -0.12, yaw: 0.7, env: moonEnv(0),
+      day: 0, cap: "new moon, midnight" },
+    { x: s.x, y: s.y + 1.6, z: s.z, pitch: -0.12, yaw: 0.7, env: moonEnv(4),
+      day: 4, cap: "full moon, midnight" }
+  ];
+} else {
+  views = [
+    { x: s.x, y: s.y + 1.6, z: s.z, pitch: -0.12, yaw: 0.7, env: day },
+    { x: s.x + 18, y: s.y + 16, z: s.z + 22, pitch: -0.55, yaw: 2.6, env: day },
+    { x: s.x, y: s.y + 1.6, z: s.z, pitch: -0.1, yaw: 2.1, env: night },
+    { x: s.x, y: s.y + 30, z: s.z + 4, pitch: -1.3, yaw: 0.4, env: day }
+  ];
+}
+views.forEach((v, k) => {
+  v.id = ids[k];
+  if (v.day !== undefined) {
+    MC.textures.tintSeason(v.day);
+    w.clock.day = v.day;
+    if (v.cap === undefined) v.cap = v.season + " day " + v.day;
+  }
+  v.cv = document.getElementById(v.id);
+  v.r = new MC.Renderer(v.cv);
+  v.r.tex = MC.textures.glTexture(v.r.gl);
+  v.world = { active: w.active.map(c => ({ cx: c.cx, cz: c.cz, meshes: { op: null, wa: null, gl: null } })) };
+  // ?lod=2 / ?lod=4 meshes the whole scene from coarse cells (NF-29). Not the
+  // default - the game only coarsens the outer rings - but it is how anyone
+  // eyeballs what the coarse path actually looks like.
+  const LODN = parseInt(q.get("lod"), 10) || 1;
+  for (const c of v.world.active)
+    v.r.upload(c, LODN > 1 ? MC.mesh.lod(w, c.cx, c.cz, LODN) : MC.mesh.build(w, c.cx, c.cz));
+  const proj = MC.mat.perspective(1.15, v.cv.width / v.cv.height, 0.06, 300);
+  const vw = MC.mat.mul(MC.mat.mul(MC.mat.rotX(-v.pitch), MC.mat.rotY(-v.yaw)), MC.mat.translate(-v.x, -v.y, -v.z));
+  v.r.render(v.world, { proj, view: vw, pos: [v.x, v.y, v.z] }, v.env, null);
+  if (v.cap) document.getElementById("c" + v.id).textContent = v.cap;
+  // T-01 / F-10: this page used to end with document.title = "views ok" no matter
+  // what happened, so a black screen and a correct screen looked identical to the
+  // runner. Read the framebuffer back and judge it.
+  const gl = v.r.gl, bw = gl.drawingBufferWidth, bh = gl.drawingBufferHeight;
+  const buf = new Uint8Array(bw * bh * 4);
+  gl.readPixels(0, 0, bw, bh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+  const seen = new Set();
+  let lum = 0, n = 0;
+  for (let i = 0; i < buf.length; i += 4 * 7) {          // every 7th pixel is enough
+    seen.add((buf[i] >> 3) + "," + (buf[i + 1] >> 3) + "," + (buf[i + 2] >> 3));
+    lum += 0.2126 * buf[i] + 0.7152 * buf[i + 1] + 0.0722 * buf[i + 2];
+    n++;
+  }
+  // The lower band is where the ground is: a whole-frame mean would be mostly sky,
+  // and a sky that does not change would flatten any lighting ratio to 1.
+  let llum = 0, ln = 0;
+  const lowEnd = Math.floor(bw * bh * 0.40) * 4;
+  for (let i = 0; i < lowEnd; i += 4 * 7) {
+    llum += 0.2126 * buf[i] + 0.7152 * buf[i + 1] + 0.0722 * buf[i + 2];
+    ln++;
+  }
+  v.px = buf; v.lum = lum / Math.max(1, n); v.hues = seen.size;
+  v.low = llum / Math.max(1, ln);
+});
+
+// The 40-colour bar is for daylight frames. A midnight frame legitimately holds
+// few distinct values - that is what midnight is - so the moon mode asks a
+// different question below instead.
+if (q.get("mode") !== "moon")
+  H.check("all " + views.length + " views drew a varied frame", views.every(v => v.hues >= 40),
+    views.map(v => v.id + " " + v.hues + " colours, mean luma " + v.lum.toFixed(0)).join(" | "));
+if (q.get("mode") === "moon" && views.length === 2) {
+  const ratio = views[1].low / Math.max(1e-6, views[0].low);
+  H.check("a full moon lights the ground 2-4x what a new moon does",
+    ratio >= 2 && ratio <= 4, "ground luma new moon " + views[0].low.toFixed(1) +
+    " vs full moon " + views[1].low.toFixed(1) + " | ratio " + ratio.toFixed(2) +
+    " | whole frame " + views[0].lum.toFixed(1) + " vs " + views[1].lum.toFixed(1));
+  H.check("the new moon is dark without being nothing", views[0].low > 2 && views[0].hues >= 8,
+    "ground luma " + views[0].low.toFixed(1) + ", " + views[0].hues + " colours in the frame");
+  H.check("and a full moon shows more of the ground than that",
+    views[1].hues > views[0].hues, views[0].hues + " colours under the new moon vs " +
+    views[1].hues + " under the full");
+}
+if (views.length > 2 && views[0] && views[2]) {
+  let diff = 0;
+  for (let i = 0; i < Math.min(views[0].px.length, views[2].px.length); i += 4)
+    diff += Math.abs(views[0].px[i] - views[2].px[i]);
+  H.check("the night view differs from the day view", diff > 0, (diff / (views[0].px.length / 4)).toFixed(1) + " mean |R difference");
+  H.check("night is darker than day", views[2].lum < views[0].lum,
+    "night " + views[2].lum.toFixed(1) + " vs day " + views[0].lum.toFixed(1));
+}
+H.log("seed", w.seed, "| mode", q.get("mode") || "views", "| chunks uploaded per view", w.active.length);
+if (q.get("mode") === "season" && views.length === 4) {
+  // Snow is the loud one: a winter frame carries far more near-white ground than a
+  // summer one, from the same camera under the same light.
+  const white = v => {
+    let n = 0;
+    for (let i = 0; i < v.px.length; i += 4) {
+      const r = v.px[i], g = v.px[i + 1], b = v.px[i + 2];
+      if (r > 215 && g > 215 && b > 215 && Math.abs(r - b) < 14) n++;
+    }
+    return n;
+  };
+  H.check("winter lays snow over ground that summer left bare", white(views[3]) > white(views[1]) + 400,
+    "summer " + white(views[1]) + " white px, winter " + white(views[3]));
+  // Amber is quieter, and it lives in the lower half where the leaves are.
+  const amber = v => {
+    let sum = 0, n = 0;
+    const half = v.px.length / 2;
+    for (let i = half; i < v.px.length; i += 8) sum += v.px[i] - v.px[i + 2], n++;
+    return sum / Math.max(1, n);
+  };
+  H.check("autumn turns the foliage amber", amber(views[2]) > amber(views[1]) + 4,
+    "summer r-b " + amber(views[1]).toFixed(1) + ", autumn " + amber(views[2]).toFixed(1));
+  let pairs = 0, worst = 1e9;
+  for (let i = 0; i < 4; i++) for (let j = i + 1; j < 4; j++) {
+    let d = 0;
+    for (let k = 0; k < views[i].px.length; k += 4) d += Math.abs(views[i].px[k] - views[j].px[k]);
+    pairs++; worst = Math.min(worst, d / (views[i].px.length / 4));
+  }
+  H.check("all four seasons draw different frames", worst > 0.5, pairs + " pairs, closest " + worst.toFixed(2));
+}
+H.done();
+</script></body></html>

@@ -1,0 +1,353 @@
+<!DOCTYPE html><html><body style="margin:0;background:#111;font:12px/1.4 ui-monospace,Menlo,monospace;color:#cfd6e4">
+<canvas id="a" width="1180" height="420"></canvas>
+<pre id="o" style="white-space:pre-wrap;margin:6px 0"></pre>
+<script src="harness.js"></script>
+<script src="../js/util.js"></script>
+<script src="../js/blocks.js"></script>
+<script src="../js/audio.js"></script>
+<script src="../js/textures.js"></script>
+<script src="../js/noise.js"></script>
+<script src="../js/gen-core.js"></script><script src="../js/clock.js"></script>
+  <script src="../js/weather.js"></script><script src="../js/ecology.js"></script>
+<script src="../js/world.js"></script><script src="../js/light.js"></script><script src="../js/map.js"></script>
+  <script src="../js/flow.js"></script>
+  <script src="../js/shapes.js"></script>
+<script src="../js/mesher.js"></script>
+<script src="../js/models.js"></script><script src="../js/renderer.js"></script>
+<script>
+// T-09 / F-07: the sun, moon and stars. The rig used to sit at fixed world
+// coordinates and be drawn through the terrain projection, so at the default
+// render distance the far plane (112) cut the 205-block star sphere in half and
+// walking a hundred blocks left the sky behind. This page pins all of it down:
+// the sky has to follow the camera, and it has to survive the fog's far plane.
+MC.textures.build();
+const q = new URLSearchParams(location.search);
+const w = new MC.World(Number(q.get("seed")) || 4242);
+
+// highest column in the map, looking out of the world: the sky fills the frame
+let best = { x: 0, z: 0, h: -1 };
+for (let x = -60; x <= 60; x++) for (let z = -60; z <= 60; z++) {
+  const h = w.colHeight(x, z);
+  if (h > best.h) best = { x, z, h };
+}
+let dir = [0, 1], far = -1;
+for (let a = 0; a < 64; a++) {
+  const th = a / 64 * Math.PI * 2, dx = Math.cos(th), dz = Math.sin(th);
+  let t = 0;
+  while (Math.abs(best.x + dx * t) < 62 && Math.abs(best.z + dz * t) < 62) t += 1;
+  if (t > far) { far = t; dir = [dx, dz]; }
+}
+const yaw = Math.atan2(-dir[1], -dir[0]), pitch = -0.12;
+
+const cv = document.getElementById("a");
+const r = new MC.Renderer(cv);
+r.tex = MC.textures.glTexture(r.gl);
+const R = 4;
+const world = { active: w.active.map(c => ({ cx: c.cx, cz: c.cz, meshes: { op: null, wa: null, gl: null } })) };
+for (const c of world.active) r.upload(c, MC.mesh.build(w, c.cx, c.cz));
+
+// env as js/game.js builds it at midnight: stars on, moon up, sun below. The
+// disc directions are put in front of the camera so the frame can actually see
+// one: what is being tested is where the rig sits, not which way it happens to
+// point.
+function discDir(dy) {
+  const fx = -Math.sin(yaw), fz = -Math.cos(yaw);
+  const L = Math.hypot(fx, dy, fz);
+  return [fx / L * MC.SKY_R, dy / L * MC.SKY_R, fz / L * MC.SKY_R];
+}
+function nightEnv(R) {
+  const fp = MC.fogFor(R, 0, 1, false), sky = [0.05, 0.07, 0.12];
+  return {
+    sky, light: [0.34, 0.40, 0.58], fogNear: fp.fogNear, fogFar: fp.fogFar, fogSky: sky,
+    star: 1,
+    sunPos: { pos: discDir(-0.4), size: 9, color: [1, .94, .74], a: 0 },
+    moonPos: { pos: discDir(0.18), size: 7, color: [.86, .9, 1], a: 1 },
+    farPlane: fp.farPlane
+  };
+}
+function dayEnv(R) {
+  const fp = MC.fogFor(R, 1, 1, false), sky = [0.53, 0.72, 0.92];
+  return {
+    sky, light: [1, .98, .94], fogNear: fp.fogNear, fogFar: fp.fogFar, fogSky: sky,
+    star: 0,
+    sunPos: { pos: discDir(0.18), size: 9, color: [1, .94, .74], a: 1 },
+    moonPos: { pos: discDir(-0.4), size: 7, color: [.86, .9, 1], a: 0 },
+    farPlane: fp.farPlane
+  };
+}
+function camAt(pos) {
+  const proj = MC.mat.perspective(1.15, cv.width / cv.height, 0.06, MC.fogFor(R, 0, 1, false).farPlane);
+  const vw = MC.mat.mul(MC.mat.mul(MC.mat.rotX(-pitch), MC.mat.rotY(-yaw)), MC.mat.translate(-pos[0], -pos[1], -pos[2]));
+  return { proj, view: vw, pos };
+}
+// The checks read the sky on its own: with no chunks in the frame every pixel is
+// sky, so "brighter than the background" means a star or a disc and nothing else.
+const empty = { active: [] };
+function skyFrame(env, pos) {
+  r.render(empty, camAt(pos), env, null);
+  return grab();
+}
+function grab() {
+  const gl = r.gl, bw = gl.drawingBufferWidth, bh = gl.drawingBufferHeight;
+  const b = new Uint8Array(bw * bh * 4);
+  gl.readPixels(0, 0, bw, bh, gl.RGBA, gl.UNSIGNED_BYTE, b);
+  return { b, bw, bh };
+}
+// the sky is one flat colour, so anything that deviates from it is sky furniture
+function dev(f, thr) {
+  const bgx = f.b[4 * (5 * f.bw + 5)], bgy = f.b[4 * (5 * f.bw + 5) + 1], bgz = f.b[4 * (5 * f.bw + 5) + 2];
+  const out = [];
+  for (let y = 0; y < f.bh; y++) for (let x = 0; x < f.bw; x++) {
+    const i = (y * f.bw + x) * 4;
+    const d = Math.abs(f.b[i] - bgx) + Math.abs(f.b[i + 1] - bgy) + Math.abs(f.b[i + 2] - bgz);
+    if (d > thr) out.push([x, y, d]);
+  }
+  return out;
+}
+function centroid(px) {
+  if (!px) return null;
+  let sx = 0, sy = 0, n = 0;
+  for (const [x, y, v] of px) { sx += x * v; sy += y * v; n += v; }
+  return n ? [sx / n, sy / n] : null;
+}
+
+const A = [best.x + 0.5, best.h + 3.0, best.z + 0.5];
+const B = [A[0] + 1000, A[1], A[2] - 600];    // the gate's 1,000-block teleport
+
+const nightA = skyFrame(nightEnv(R), A);
+const nightB = skyFrame(nightEnv(R), B);
+
+// The moon and the stars are the same colour; the moon is the only thing big
+// enough to have neighbours, so it is found as a blob, not as a brightness.
+function disc(f, thr) {
+  const all = dev(f, thr);
+  if (!all.length) return null;
+  // the stars are brighter than the moon, so "brightest pixel" is a star. The
+  // disc is the only thing with neighbours.
+  let seed = all[0], seedN = -1;
+  for (const p of all) {
+    let n = 0;
+    for (const q of all) if (Math.abs(q[0] - p[0]) <= 4 && Math.abs(q[1] - p[1]) <= 4) n++;
+    if (n > seedN) { seedN = n; seed = p; }
+  }
+  return all.filter(p => Math.hypot(p[0] - seed[0], p[1] - seed[1]) < 26);
+}
+const moonA = disc(nightA, 200), moonB = disc(nightB, 200);
+H.check("the moon is drawn", !!moonA && moonA.length > 100, moonA ? moonA.length + " px of moon" : "no moon");
+const cA = centroid(moonA), cB = centroid(moonB);
+H.check("the sky follows the player: the moon holds its screen position",
+  cA && cB && Math.hypot(cA[0] - cB[0], cA[1] - cB[1]) < 8,
+  "moon centroid " + (cA ? cA.map(v => v.toFixed(0)).join(",") : "none") + " here -> " +
+  (cB ? cB.map(v => v.toFixed(0)).join(",") : "none") + " 1166 blocks away");
+
+const near = (p, c) => Math.hypot(p[0] - c[0], p[1] - c[1]);
+const starsA = dev(nightA, 25).filter(p => !cA || near(p, cA) > 30);
+H.check("the night sky has stars in it", starsA.length > 60, starsA.length + " star px");
+let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+for (const [x, y] of starsA) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+H.check("they are a field, not one blob", (x1 - x0) > nightA.bw * 0.5 && (y1 - y0) > nightA.bh * 0.3,
+  "spread " + (x1 - x0) + "x" + (y1 - y0) + " of a " + nightA.bw + "x" + nightA.bh + " frame");
+
+// the day sky is bright and flat: the sun is the only thing in it, and it is in
+// the same place the moon was
+const day = skyFrame(dayEnv(R), A);
+const sunD = disc(day, 60), cS = centroid(sunD);
+H.check("the sun is drawn too", !!sunD && sunD.length > 100, sunD ? sunD.length + " px of sun" : "no sun");
+const strayDay = dev(day, 60).filter(p => !cS || near(p, cS) > 30);
+H.check("the stars are gone in daylight", strayDay.length < starsA.length * 0.3,
+  starsA.length + " px of stars at night -> " + strayDay.length + " px of stray light by day");
+
+// and the stars have to survive the fog far plane: at R=1 the terrain far plane
+// is ~14 blocks, the star sphere is at 205, so a sky drawn through the terrain
+// projection would be clipped away entirely
+const tight = skyFrame(nightEnv(1), A);
+const starsT = dev(tight, 25).filter(p => !cA || near(p, cA) > 30);
+H.check("the stars survive the shortest render distance", starsT.length > starsA.length * 0.6,
+  "far plane " + MC.fogFor(1, 0, 1, false).farPlane.toFixed(0) + " vs sky radius " + MC.SKY_R +
+  ": " + starsA.length + " px at R" + R + " -> " + starsT.length + " px at R1");
+
+// leave the last frame up for the screenshot: night, terrain, moon high
+r.render(world, camAt(A), nightEnv(R), null);
+// NF-37: the sky is driven by the calendar now. The same clock reading has to be
+// daylight in summer and night in winter, and the stars have to follow. game.js
+// builds its env() from MC.sunElev / MC.sunArc; this page repeats those three lines
+// (it cannot load game.js), and test/clock.js pins the arithmetic itself.
+function calEnv(day, time, R) {
+  const elev = MC.sunElev(day, time);
+  const sun = elev * 0.5 + 0.5;
+  const NIGHTC = [0.05, 0.07, 0.12], DAYC = [0.53, 0.72, 0.92];
+  const LNIGHT = [0.34, 0.40, 0.58], LDAY = [1.0, 0.98, 0.94];
+  const sky = [0, 0, 0], light = [0, 0, 0];
+  for (let i = 0; i < 3; i++) {
+    sky[i] = MC.lerp(NIGHTC[i], DAYC[i], sun);
+    light[i] = MC.lerp(LNIGHT[i], LDAY[i], sun);
+  }
+  const dy = Math.sin(MC.sunArc(day, time) * Math.PI);
+  const fp = MC.fogFor(R, sun, 1, false);
+  return {
+    sky, light, fogSky: sky, fogNear: fp.fogNear, fogFar: fp.fogFar, farPlane: fp.farPlane,
+    star: MC.clamp(1 - sun * 2.4, 0, 1),
+    sunPos: { pos: discDir(dy), size: 9, color: [1, .94, .74], a: dy > 0 ? MC.clamp(sun * 1.6, 0, 1) : 0 },
+    moonPos: { pos: discDir(-dy), size: 7, color: [.86, .9, 1], a: dy > 0 ? 0 : MC.clamp(1 - sun * 1.8, 0, 1) }
+  };
+}
+function luma(f) {
+  let s = 0;
+  for (let i = 0; i < f.b.length; i += 4) s += (f.b[i] + f.b[i + 1] + f.b[i + 2]) / 3;
+  return s / (f.b.length / 4);
+}
+// ---- NF-37: the sky dome ----
+// game.js feeds the renderer MC.skyPalette's zenith / horizon / ground / glow plus
+// the sun direction it already has. This page assembles the same env.
+function domeEnv(day, time, R) {
+  const e = calEnv(day, time, R);
+  // game.js keeps these on one persistent ENV object; here they are fresh per call,
+  // which is fine for a gate that renders one frame at a time.
+  e.zenith = [0, 0, 0]; e.horizon = [0, 0, 0]; e.ground = [0, 0, 0]; e.glow = 0;
+  e.sunTint = [1.0, 0.55, 0.30];
+  MC.skyPalette(day, time, e);
+  const ang = MC.sunArc(day, time) * Math.PI;
+  const dx = Math.cos(ang) * 0.62, dy = Math.sin(ang), dz = 0.35;
+  const L = Math.hypot(dx, dy, dz);
+  e.sunDir = [dx / L, dy / L, dz / L];
+  e.fogSky = e.horizon;              // the fog matches the band the terrain sits in
+  return e;
+}
+function camPitch(pos, pi) {
+  const proj = MC.mat.perspective(1.15, cv.width / cv.height, 0.06, MC.fogFor(R, 0, 1, false).farPlane);
+  const vw = MC.mat.mul(MC.mat.mul(MC.mat.rotX(-pi), MC.mat.rotY(-yaw)), MC.mat.translate(-pos[0], -pos[1], -pos[2]));
+  return { proj, view: vw, pos };
+}
+function domeFrame(env, pi, pos) {
+  r.render(empty, camPitch(pos || A, pi), env, null);
+  return grab();
+}
+// readPixels puts row 0 at the bottom of the frame, so a low band is near the
+// horizon and a high band is near the zenith.
+function band(f, y0, y1) {
+  let br = 0, bg = 0, bb = 0, n = 0;
+  for (let y = y0; y < y1; y++) for (let x = 0; x < f.bw; x += 7) {
+    const i = (y * f.bw + x) * 4; br += f.b[i]; bg += f.b[i + 1]; bb += f.b[i + 2]; n++;
+  }
+  return [br / n, bg / n, bb / n];
+}
+const noonUp = domeFrame(domeEnv(8, 0.25, R), 1.25);
+const topNoon = band(noonUp, noonUp.bh - 30, noonUp.bh), lowNoon = band(noonUp, 0, 30);
+H.check("the sky is a gradient, not one flat colour",
+  Math.abs(topNoon[2] - lowNoon[2]) > 8 || Math.abs(topNoon[0] - lowNoon[0]) > 8,
+  "looking up: zenith " + topNoon.map(v => v.toFixed(0)).join(",") +
+  " vs low " + lowNoon.map(v => v.toFixed(0)).join(","));
+const dawnLow = band(domeFrame(domeEnv(8, MC.sunrise(8) + 0.015, R), 0.05), 0, 30);
+H.check("dawn warms the horizon band",
+  dawnLow[0] - dawnLow[2] > lowNoon[0] - lowNoon[2] + 6,
+  "dawn r-b " + (dawnLow[0] - dawnLow[2]).toFixed(1) + " vs noon " +
+  (lowNoon[0] - lowNoon[2]).toFixed(1));
+// Midnight is the middle of the night half, not "twelve hours after sunrise":
+// summer's night runs from 13:26 to 22:33, so its middle is about 06:00 on the
+// clock face of the next day - 0.75 of the day fraction.
+const MID = (MC.sunset(8) + (1 - MC.dayLength(8)) / 2) % 1;
+const nightDome = domeFrame(domeEnv(8, MID, R), 0.6);
+const noonFlat = domeFrame(domeEnv(8, 0.25, R), 0.6);
+H.check("the dome is dark at midnight and bright at noon",
+  luma(nightDome) < luma(noonFlat) * 0.35,
+  MC.clockHHMM(MID) + ": " + luma(nightDome).toFixed(1) + " vs noon " + luma(noonFlat).toFixed(1));
+// A gradient breaks "anything that differs from the background is a star", so the
+// star field is measured by what turning it off takes away.
+const envN = domeEnv(8, MID, R);
+const withStars = domeFrame(envN, 0.6);
+envN.star = 0;
+const noStars = domeFrame(envN, 0.6);
+let starPx = 0;
+for (let i = 0; i < withStars.b.length; i += 4) {
+  const d = Math.abs(withStars.b[i] - noStars.b[i]) + Math.abs(withStars.b[i + 1] - noStars.b[i + 1]) +
+    Math.abs(withStars.b[i + 2] - noStars.b[i + 2]);
+  if (d > 30) starPx++;
+}
+H.check("the stars still show through the dome",
+  starPx > starsA.length * 0.6,
+  starPx + " px come from the star field (the flat-sky gate found " + starsA.length + ")");
+
+// 12:29 on the clock. Summer (a 0.62 day) still has the sun above the horizon;
+// winter (0.38) lost it almost an hour ago.
+const sumDusk = skyFrame(calEnv(8, 0.52, R), A);
+const winDusk = skyFrame(calEnv(24, 0.52, R), A);
+H.check("the same clock time is daylight in summer and night in winter",
+  luma(sumDusk) > luma(winDusk) * 1.4,
+  "12:29: summer sky " + luma(sumDusk).toFixed(1) + " vs winter " + luma(winDusk).toFixed(1));
+// Count stars, not light: the summer frame still has the sun disc in it, and a
+// disc is a thousand pixels of "bright".
+const cSum = centroid(disc(sumDusk, 60)), cWin = centroid(disc(winDusk, 60));
+const starsSum = dev(sumDusk, 25).filter(p => !cSum || near(p, cSum) > 30);
+const starsWin = dev(winDusk, 25).filter(p => !cWin || near(p, cWin) > 30);
+H.check("and the stars come out for the winter one",
+  starsWin.length > 60 && starsWin.length > starsSum.length * 3,
+  starsWin.length + " star px in winter vs " + starsSum.length + " in summer" +
+  (cSum ? " (summer disc found at " + cSum.map(v => v.toFixed(0)).join(",") + ")" : " (no summer disc)"));
+const sumNoon = skyFrame(calEnv(8, 0.25, R), A), winNoon = skyFrame(calEnv(24, 0.25, R), A);
+H.check("noon is noon in either season",
+  Math.abs(luma(sumNoon) - luma(winNoon)) < luma(sumNoon) * 0.05,
+  "summer " + luma(sumNoon).toFixed(1) + " vs winter " + luma(winNoon).toFixed(1));
+
+// ---- NF-39: weather on the dome ----
+// The world is 64 tall, so the cloud layer cannot be geometry above the terrain:
+// it lives on the dome and scrolls with the wind. Same clock, same camera - the only
+// difference between these frames is the state the sky is in.
+function wxEnv(day, time, state, R) {
+  const e = domeEnv(day, time, R);
+  const wx = Object.assign({}, new MC.Weather(4242).at(day),
+    { state: state, cloud: MC.WEATHER.CLOUD[state] });
+  e.cloud = wx.cloud;
+  e.cloudT = (day + time) * 0.055;      // game.js derives it from the clock
+  e.windX = wx.windX; e.windZ = wx.windZ;
+  MC.skyWeather(e, wx);
+  e.fogSky = e.horizon;
+  return e;
+}
+function diff(f, g) {
+  let s = 0;
+  for (let i = 0; i < f.b.length; i += 4) s += Math.abs(f.b[i] - g.b[i]) / 3;
+  return s / (f.b.length / 4);
+}
+const clearF = domeFrame(wxEnv(8, 0.25, "clear", R), 0.9);
+const stormF = domeFrame(wxEnv(8, 0.25, "storm", R), 0.9);
+// A sunlit cloud top is genuinely brighter than blue sky, so "a storm is dimmer"
+// is only true of the ground under it - cloud cover eats env.light, not the dome.
+// These two frames render the terrain, which is where that shows.
+r.render(world, camPitch(A, -0.30), wxEnv(8, 0.25, "clear", R), null); const clearS = grab();
+r.render(world, camPitch(A, -0.30), wxEnv(8, 0.25, "storm", R), null); const stormS = grab();
+H.check("a storm dims the ground under it at the same clock time",
+  luma(stormS) < luma(clearS) - 8, "clear " + luma(clearS).toFixed(1) + " vs storm " + luma(stormS).toFixed(1));
+function blue(f) { let s = 0, n = 0; for (let i = 0; i < f.b.length; i += 4) { s += f.b[i + 2] - f.b[i]; n++; } return s / n; }
+H.check("and takes the blue out of the sky",
+  blue(stormF) < blue(clearF) - 12, "clear b-r " + blue(clearF).toFixed(1) + " vs storm " + blue(stormF).toFixed(1));
+const lateF = domeFrame(wxEnv(8, 0.40, "storm", R), 0.9);
+H.check("the cloud layer moves with the clock", diff(stormF, lateF) > 1.5,
+  "mean change " + diff(stormF, lateF).toFixed(2));
+const flashE = wxEnv(8, 0.25, "storm", R); flashE.flash = 1;
+const flashF = domeFrame(flashE, 0.9);
+H.check("lightning brightens the sky", luma(flashF) > luma(stormF) + 10,
+  luma(stormF).toFixed(1) + " -> " + luma(flashF).toFixed(1));
+
+// ?at=dawn|noon|dusk|night leaves one time of day on screen for a screenshot
+// (docs/sky-*.png). Terrain and all, so the shot shows what the sky does to a scene.
+const AT = q.get("at");
+if (AT) {
+  const day = Number(q.get("day")) || 8;
+  const t = { dawn: MC.sunrise(day) + 0.015, noon: 0.25, dusk: MC.sunset(day) - 0.015,
+              night: (MC.sunset(day) + (1 - MC.dayLength(day)) / 2) % 1 }[AT];
+  if (t !== undefined) {
+    // &wx=storm puts the scene under a held weather state, for docs/sky-*.png.
+    const wxName = q.get("wx");
+    const e = wxName ? wxEnv(day, t, wxName, R) : domeEnv(day, t, R);
+    r.render(world, camAt(A), e, null);
+    H.log("shot", AT, "day " + day + " at " + t.toFixed(3) + " (" + MC.clockHHMM(t) + ")" +
+      (wxName ? " under " + wxName : ""));
+  }
+}
+
+H.log("seed", q.get("seed") || 4242, "| sky radius", MC.SKY_R, "| from col", best.x + "," + best.z,
+  "h" + best.h, "| looking out", far, "blocks");
+H.log("R" + R, "farPlane=" + MC.fogFor(R, 0, 1, false).farPlane.toFixed(1),
+  "moon px", moonA.length, "star px", starsA.length);
+H.done();
+</script></body></html>

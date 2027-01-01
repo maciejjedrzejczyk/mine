@@ -1,0 +1,121 @@
+<!DOCTYPE html><html><body style="margin:0;background:#111;font:12px/1.4 ui-monospace,Menlo,monospace;color:#cfd6e4">
+<canvas id="a" width="1180" height="420"></canvas>
+<pre id="o" style="white-space:pre-wrap;margin:6px 0"></pre>
+<script src="harness.js"></script>
+<script src="../js/util.js"></script>
+<script src="../js/blocks.js"></script>
+<script src="../js/audio.js"></script>
+<script src="../js/textures.js"></script>
+<script src="../js/noise.js"></script>
+<script src="../js/gen-core.js"></script><script src="../js/clock.js"></script>
+  <script src="../js/weather.js"></script><script src="../js/ecology.js"></script>
+<script src="../js/world.js"></script><script src="../js/light.js"></script><script src="../js/shapes.js"></script>
+<script src="../js/mesher.js"></script>
+<script src="../js/models.js"></script><script src="../js/renderer.js"></script>
+<script>
+// T-08 / F-06: one wide frame at R = 8, camera on high ground looking level at
+// the horizon, so the fog band and the streaming boundary are both in shot.
+MC.textures.build();
+const q = new URLSearchParams(location.search);
+const w = new MC.World(Number(q.get("seed")) || 4242);
+const R = 8;
+const fp = MC.fogFor(R, 1, 1, false);
+const sky = [0.53, 0.72, 0.92];
+const env = { sky, light: [1, 0.98, 0.94], fogNear: fp.fogNear, fogFar: fp.fogFar, fogSky: sky };
+
+// the highest column in the whole map, looking away from the centre: that is the
+// longest view over the world, so the fog band and the boundary are both in shot
+let best = { x: 0, z: 0, h: -1 };
+for (let x = -60; x <= 60; x++) for (let z = -60; z <= 60; z++) {
+  const h = w.colHeight(x, z);
+  if (h > best.h) best = { x, z, h };
+}
+const cx = best.x + 0.5, cy = best.h + 3.0, cz = best.z + 0.5;
+// yaw for the direction that points furthest out of the map from here
+let dir = [0, 1], far = -1;
+for (let a = 0; a < 64; a++) {
+  const th = a / 64 * Math.PI * 2;
+  const dx = Math.cos(th), dz = Math.sin(th);
+  let t = 0;                                        // how far before the map edge
+  while (Math.abs(best.x + dx * t) < 62 && Math.abs(best.z + dz * t) < 62) t += 1;
+  if (t > far) { far = t; dir = [dx, dz]; }
+}
+// forward = (-sin yaw, -cos yaw), so the yaw that looks along (dx,dz)
+const yaw = Number(q.get("yaw") ?? Math.atan2(-dir[1], -dir[0])), pitch = Number(q.get("pitch") ?? -0.06);
+H.log("looking out", far + " blocks", "dir", dir.map(v => v.toFixed(2)).join(","));
+
+const cv = document.getElementById("a");
+const r = new MC.Renderer(cv);
+r.tex = MC.textures.glTexture(r.gl);
+const world = { active: w.active.map(c => ({ cx: c.cx, cz: c.cz, meshes: { op: null, wa: null, gl: null } })) };
+for (const c of world.active) r.upload(c, MC.mesh.build(w, c.cx, c.cz));
+const proj = MC.mat.perspective(1.15, cv.width / cv.height, 0.06, fp.farPlane);
+const vw = MC.mat.mul(MC.mat.mul(MC.mat.rotX(-pitch), MC.mat.rotY(-yaw)), MC.mat.translate(-cx, -cy, -cz));
+const cam = { proj, view: vw, pos: [cx, cy, cz] };
+r.render(world, cam, env, null);
+
+// read the frame back, then render it again with the fog switched off (fogNear
+// past the far plane makes t 0 everywhere) and compare. That is what proves the
+// sky-colour match at the boundary is the fog doing it, not the terrain ending.
+function grab() {
+  const gl = r.gl, bw = gl.drawingBufferWidth, bh = gl.drawingBufferHeight;
+  const buf = new Uint8Array(bw * bh * 4);
+  gl.readPixels(0, 0, bw, bh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+  return { buf, bw, bh };
+}
+const fogged = grab();
+// the far band of the frame: right-hand third, upper middle. readPixels is
+// bottom-up, so "upper middle" is rows 0.40..0.70 of the buffer.
+const skyPx = [sky[0] * 255, sky[1] * 255, sky[2] * 255];
+
+r.render(world, cam, { sky, light: env.light, fogNear: 1e6, fogFar: 1e6 + 1, fogSky: sky }, null);
+const clear = grab();
+
+// Where is the horizon? The camera is pitched down by `pitch`, so the horizon
+// sits above the middle of the frame by (0.5 / tan(fov/2)) * pitch, and
+// readPixels counts rows from the bottom. Terrain that silhouettes just below
+// that line is terrain at the far edge of the world: near objects tower above it.
+const horizon = fogged.bh * (0.5 + (0.5 / Math.tan(1.15 / 2)) * -pitch);
+let n = 0, devFogged = 0, devClear = 0, visFogged = 0, visClear = 0;
+for (let y = Math.max(0, Math.floor(horizon - fogged.bh * 0.30)); y < Math.floor(horizon); y++)
+  for (let x = Math.floor(fogged.bw * 0.45); x < fogged.bw; x++) {
+    const i = (y * fogged.bw + x) * 4;
+    const dc = Math.abs(clear.buf[i] - skyPx[0]) + Math.abs(clear.buf[i + 1] - skyPx[1]) +
+               Math.abs(clear.buf[i + 2] - skyPx[2]);
+    const df = Math.abs(fogged.buf[i] - skyPx[0]) + Math.abs(fogged.buf[i + 1] - skyPx[1]) +
+               Math.abs(fogged.buf[i + 2] - skyPx[2]);
+    n++;
+    devClear += dc; devFogged += df;
+    if (dc > 60) visClear++;                       // terrain you can still see
+    if (df > 60) visFogged++;
+  }
+devFogged /= n; devClear /= n;
+H.log("horizon row", horizon.toFixed(0), "of", fogged.bh, "| band px", n,
+  "| visible terrain", visClear, "->", visFogged);
+H.check("the fog pulls the far half of the frame to the sky colour", devFogged < devClear * 0.5,
+  "mean sum |rgb - sky| " + devClear.toFixed(0) + " without fog -> " + devFogged.toFixed(0) + " with it");
+H.check("most of the far terrain stops being visible", visFogged < visClear * 0.6,
+  visClear + " px of visible terrain without fog -> " + visFogged + " with it");
+
+// and the fog must not eat the near field: the bottom-left of the frame is ground
+// a few blocks from the camera, and it should be almost untouched
+let nearDiff = 0;
+for (let y = 0; y < Math.floor(fogged.bh * 0.25); y++)
+  for (let x = 0; x < Math.floor(fogged.bw * 0.3); x++) {
+    const i = (y * fogged.bw + x) * 4;
+    nearDiff += Math.abs(fogged.buf[i] - clear.buf[i]) + Math.abs(fogged.buf[i + 1] - clear.buf[i + 1]) +
+                Math.abs(fogged.buf[i + 2] - clear.buf[i + 2]);
+  }
+nearDiff /= (Math.floor(fogged.bh * 0.25) * Math.floor(fogged.bw * 0.3) * 3);
+H.check("the near field is left alone", nearDiff < 6, "mean |rgb difference| " + nearDiff.toFixed(2));
+
+H.log("R" + R, "near=" + fp.fogNear.toFixed(1), "far=" + fp.fogFar.toFixed(1),
+  "farPlane=" + fp.farPlane.toFixed(1), "from col " + best.x + "," + best.z + " h" + best.h);
+for (const d of [40, 60, 80, 100, 112, 120])
+  H.log("  fog at " + d + " blocks:", MC.fogFactor(d, best.h, env).toFixed(3));
+const seen = new Set();
+for (let i = 0; i < clear.buf.length; i += 4 * 7)
+  seen.add((clear.buf[i] >> 3) + "," + (clear.buf[i + 1] >> 3) + "," + (clear.buf[i + 2] >> 3));
+H.check("the frame is not blank", seen.size >= 40, clear.buf.length / 4 + " px, " + seen.size + " colours");
+H.done();
+</script></body></html>

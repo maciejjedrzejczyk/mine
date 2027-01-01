@@ -1,0 +1,265 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>gen parity</title></head>
+<body style="margin:0;background:#111;font:12px/1.4 ui-monospace,Menlo,monospace;color:#cfd6e4">
+<pre id="o" style="white-space:pre-wrap;margin:6px"></pre>
+<script src="harness.js"></script>
+<script src="../js/util.js"></script>
+<script src="../js/blocks.js"></script>
+<script src="../js/noise.js"></script>
+<script src="../js/gen-core.js"></script>
+<script src="../js/clock.js"></script>
+  <script src="../js/weather.js"></script><script src="../js/ecology.js"></script>
+<script src="../js/world.js"></script><script src="../js/light.js"></script><script src="../js/shapes.js"></script>
+<script src="../js/mesher.js"></script>
+<script>
+// NF-01b: the worker must produce the same bytes as the main thread, or every
+// later tier is built on sand. Three seeds x 16 chunks, compared byte for byte -
+// small because the comparison runs on both sides and the harness only gives a
+// page a second or two of real CPU for the worker thread.
+//
+// The interesting part is not the terrain fill - that is a loop over columns and
+// hard to get wrong twice. It is the tree pass: stampTrees walks the 3x3 chunk
+// window in a fixed order and writes only the cells that land inside this chunk,
+// so a chunk's bytes depend on the ORDER chunks are generated unless every gate
+// is a pure function of (x, z, seed). So the worker is asked for the 64 chunks in
+// the opposite order, and the main thread regenerates each chunk in a fresh World
+// as well as in one that already holds its neighbours.
+(function () {
+  "use strict";
+  const H = window.H;
+  const SEEDS = [4242, 12345, 777];
+  const N = 4;                                   // 4x4 = 16 chunks per seed
+  const CS = MC.DIMS.CS, H2 = MC.DIMS.H;
+
+  // A fresh World per chunk: nothing an earlier chunk left behind can be leaning on.
+  function syncFresh(seed, cx, cz) {
+    return new MC.World(seed, false).generateChunk(cx, cz).data;
+  }
+  // One World that keeps generating: the warm column cache is the normal case.
+  function syncWarm(seed, cx, cz, w) {
+    return w.generateChunk(cx, cz).data;
+  }
+
+  function firstDiff(a, b) {
+    const n = Math.min(a.length, b.length);
+    for (let i = 0; i < n; i++) if (a[i] !== b[i]) return i;
+    return a.length === b.length ? -1 : n;
+  }
+
+  const workerOK = (location.protocol !== "file:") && typeof Worker === "function";
+  H.log("worker path available:", workerOK,
+    workerOK ? "" : "(file:// gives an opaque origin, so Chrome refuses new Worker - the sync path is the fallback)");
+
+  let worker = null;
+  if (workerOK) {
+    try { worker = new Worker("../js/gen-worker.js"); } catch (e) { H.log("new Worker threw:", e.message); }
+  }
+  const pending = new Map();
+  let seq = 0;
+  if (worker) {
+    worker.onmessage = function (e) {
+      const m = e.data, cb = pending.get(m.id);
+      pending.delete(m.id);
+      if (cb) cb(m);
+    };
+    worker.onerror = function (e) { H.log("worker error:", e.message); };
+  }
+  function ask(seed, cx, cz) {
+    return new Promise(res => {
+      const id = ++seq;
+      pending.set(id, res);
+      worker.postMessage({ t: "gen", id: id, seed: seed, cx: cx, cz: cz });
+    });
+  }
+
+  // A heartbeat keeps the page alive while the worker is working. Under
+  // --virtual-time-budget Chrome jumps an idle page straight to the end of its
+  // budget and dumps the DOM, which kills the worker mid-queue; a pending timer
+  // holds the page open, and the burn in each tick is real CPU the worker thread
+  // can use. Without this the 192 requests never come back.
+  // A heartbeat keeps the page alive while the worker is working. Under
+  // --virtual-time-budget Chrome jumps an idle page with no pending timer straight
+  // to the end of its budget and dumps the DOM, which kills the worker mid-queue.
+  // A pending timer holds the page open. The burn has to stay small: a busy main
+  // thread competes with the worker for the one or two seconds of REAL time this
+  // harness gives a page, and the worker needs that CPU more than we do.
+  const beat = setInterval(() => { let sink = 0; for (let i = 0; i < 60000; i++) sink += Math.sqrt(i); window.__beat = sink; }, 20);
+  function stopBeat() { clearInterval(beat); }
+
+  // Ask in groups and wait for each batch. Posting everything and then sitting in
+  // a synchronous loop leaves the worker's queue full when the process exits.
+  function askAll(jobs) {
+    let i = 0;
+    return new Promise(res => {
+      (function group() {
+        const chain = [];
+        for (let k = 0; k < 8 && i < jobs.length; k++, i++) {
+          const j = jobs[i];
+          chain.push(ask(j.seed, j.cx, j.cz).then(m => { j.got = m; }));
+        }
+        Promise.all(chain).then(() => { if (i < jobs.length) setTimeout(group, 0); else res(); });
+      })();
+    });
+  }
+
+  function boot() {
+    if (!worker) return Promise.resolve(false);
+    return new Promise(res => {
+      const id = ++seq;
+      pending.set(id, m => res(m.t === "pong"));
+      worker.postMessage({ t: "ping", id: id });
+      setTimeout(() => res(false), 4000);
+    });
+  }
+
+  boot().then(alive => {
+    H.check("the generation worker answers", alive, worker ? "answered the ping" : "no worker constructed");
+    if (!alive) { stopBeat(); H.done(); return; }
+    // Asked in reverse order while the main thread walks them forward, so neither
+    // side can be helped by the order it asked in.
+    const jobs = [];
+    for (const seed of SEEDS) {
+      const warm = new MC.World(seed, false);
+      for (let cz = 0; cz < N; cz++) for (let cx = 0; cx < N; cx++) jobs.push({ seed, cx, cz, warm });
+    }
+    jobs.reverse();
+    return askAll(jobs).then(() => {
+      H.log("worker answered", jobs.filter(j => j.got).length, "of", jobs.length, "chunks");
+      // The same chunk twice from one cached World: the column cache is warm the
+      // second time, and a cache that changes the answer is a bug waiting for a
+      // reload. It also proves the cells travel as a copy - transferring the
+      // worker's own buffer would detach it and the re-ask would read all air.
+      const again = [jobs[0], jobs[13], jobs[27]];
+      return Promise.all(again.map(j => ask(j.seed, j.cx, j.cz)
+        .then(m => { j.reask = m && new Uint8Array(m.data); })));
+    }).then(() => jobs);
+  }).then(jobs => {
+    if (!jobs) return;
+    let bad = 0, badWarm = 0, badReask = 0, seaOK = true, firstBad = null;
+    const blocks = new Set();
+    let cells = 0, solid = 0;
+    for (const j of jobs) {
+      const g = j.got;
+      if (!g || g.t !== "gen") { bad++; continue; }
+      const workerBytes = new Uint8Array(g.data);
+      const warmBytes = syncWarm(j.seed, j.cx, j.cz, j.warm);          // main thread, warm world
+      const freshBytes = syncFresh(j.seed, j.cx, j.cz);                // main thread, fresh world
+      const d1 = firstDiff(workerBytes, warmBytes);
+      const d2 = firstDiff(warmBytes, freshBytes);
+      if (d1 >= 0) { bad++; if (!firstBad) firstBad = j.seed + "@" + j.cx + "," + j.cz + " byte " + d1; }
+      if (d2 >= 0) badWarm++;
+      if (j.reask && firstDiff(workerBytes, j.reask) >= 0) badReask++;
+      for (let i = 0; i < workerBytes.length; i++) { cells++; if (workerBytes[i]) { solid++; blocks.add(workerBytes[i]); } }
+      if (g.sea !== MC.gen.seaFor(j.seed)) seaOK = false;
+    }
+    finish(jobs, bad, badWarm, badReask, blocks, seaOK, firstBad, cells, solid);
+  }).catch(e => { stopBeat(); H.log("threw:", (e && e.stack) || e); H.done(); });
+  setTimeout(() => { if (document.title === "gen parity") { H.log("WATCHDOG: nothing resolved"); stopBeat(); H.done(); } }, 60000);
+
+  function finish(jobs, bad, badWarm, badReask, blocks, seaOK, firstBad, cells, solid) {
+    H.check("worker bytes equal main-thread bytes for every chunk",
+      bad === 0, jobs.length + " chunks compared, " + bad + " differ" + (firstBad ? " (first " + firstBad + ")" : ""));
+    H.check("a fresh world and a warm world agree chunk for chunk",
+      badWarm === 0, badWarm + " of " + jobs.length + " chunks differ");
+    const reasked = jobs.filter(j => j.reask).length;
+    H.check("a chunk asked for twice from one cached World comes back identical",
+      badReask === 0 && reasked === 3, badReask + " of " + reasked + " re-asks differ");
+    H.check("the sea level comes from the seed the same way on both sides", seaOK,
+      SEEDS.map(s => s + "=" + MC.gen.seaFor(s)).join(" "));
+    // Parity of empty buffers would prove nothing: the set has to contain the
+    // things generation is supposed to place.
+    const names = [...blocks].filter(id => id).map(id => (MC.BLOCKS[id] || {}).name).filter(Boolean);
+    H.check("the chunks compared actually hold terrain and plants",
+      blocks.has(MC.BY_NAME.Stone) && blocks.has(MC.BY_NAME.Water) &&
+      (blocks.has(MC.BY_NAME.Wood) || blocks.has(MC.BY_NAME.Spruce) || blocks.has(MC.BY_NAME.Cactus)),
+      solid + " of " + cells + " cells non-air; ids seen: " + names.slice(0, 12).join(","));
+    meshParity().catch(e => H.log("mesh parity threw:", (e && e.stack) || e)).then(() => {
+      stopBeat();
+      H.done();
+      if (worker) worker.terminate();
+    });
+  }
+
+  // ---- NF-01 gate, the meshing half: a worker mesh equals the fallback mesh ----
+  // Byte for byte, all three buckets, for the requests the game actually sends.
+  // Two of them are the ways the worker used to be wrong:
+  //   - a winter day: the worker's World has a clock that never ticks, and it used to
+  //     snow for day 0 (spring) whatever the main thread's calendar said (NF-38);
+  //   - an edit that was taken back: each request carries the whole edit set, and
+  //     the worker used to paint edits onto its cached chunk without ever removing
+  //     one, so a block the player had undone kept coming back in its meshes.
+  const GRIDN = 8;
+  MC.textures = MC.textures || { GRID: GRIDN };
+  const WINTER = 24, SDAYS = 8;
+  function build(msg) {
+    return new Promise(res => {
+      const id = ++seq;
+      pending.set(id, res);
+      worker.postMessage(Object.assign({ t: "build", id: id, lv: 1, grid: GRIDN, seasonDays: SDAYS }, msg));
+    });
+  }
+  function meshBytesDiffer(got, b) {
+    for (const k of ["op", "wa", "gl"]) {
+      const p = got.parts[k];
+      const wv = new Uint8Array(p.v, 0, p.n), wi = new Uint32Array(p.i, 0, p.m);
+      const mv = b[k].v, mi = b[k].i;
+      if (firstDiff(wv, mv) >= 0) return k + ".v (" + wv.length + " vs " + mv.length + " bytes)";
+      if (firstDiff(wi, mi) >= 0) return k + ".i (" + wi.length + " vs " + mi.length + " indices)";
+    }
+    return "";
+  }
+  function mainMesh(seed, cx, cz, day, edits) {
+    const w = new MC.World(seed, false);
+    for (const e of edits || []) w.set(e[0], e[1], e[2], e[3], 0);
+    for (let oz = -1; oz <= 1; oz++) for (let ox = -1; ox <= 1; ox++) w.ensure(cx + ox, cz + oz);
+    w.frostDay = day;
+    return MC.mesh.build(w, cx, cz);
+  }
+  function meshParity() {
+    MC.setSeasonDays(SDAYS);
+    const seed = 4242;
+    // A chunk with frozen columns in winter, so the winter request can tell the
+    // calendars apart; the search is cheap (frozenAt reads cached column records).
+    const probe = new MC.World(seed, false);
+    let cx = -1, cz = -1, cold = 0;
+    for (let z = 1; z < 7 && cx < 0; z++) for (let x = 1; x < 7 && cx < 0; x++) {
+      let n = 0;
+      for (let lz = 0; lz < CS; lz++) for (let lx = 0; lx < CS; lx++)
+        if (probe.frozenAt(x * CS + lx, z * CS + lz, WINTER)) n++;
+      if (n > 32) { cx = x; cz = z; cold = n; }
+    }
+    if (cx < 0) { cx = 2; cz = 2; }
+    H.log("mesh parity on seed " + seed + " chunk " + cx + "," + cz + " (" + cold + " frozen columns in winter)");
+    // A cell a little above the generated surface (air, or water under the sea).
+    const ex = cx * CS + 5, ez = cz * CS + 7, ey = probe.colHeight(ex, ez) + 3;
+    const li = probe.liOf(ex, ey, ez);
+    const STONE = MC.BY_NAME.Stone;
+    const withEdit = [[cx, cz, [[li, STONE]]]];
+    const spring = mainMesh(seed, cx, cz, 0), winter = mainMesh(seed, cx, cz, WINTER);
+    const edited = mainMesh(seed, cx, cz, 0, [[ex, ey, ez, STONE]]);
+    return build({ seed, cx, cz, day: 0, edits: [] }).then(m => {
+      const d = meshBytesDiffer(m, spring);
+      H.check("a worker mesh is byte-identical to the fallback mesh (spring)", !d, d || "op/wa/gl vertices and indices equal");
+      return build({ seed, cx, cz, day: WINTER, edits: [] });
+    }).then(m => {
+      const d = meshBytesDiffer(m, winter);
+      const differs = !!meshBytesDiffer(m, spring);
+      H.check("in winter too: the worker snows for the calendar day it is sent", !d && (differs || cold === 0),
+        (d || "identical to the fallback") + " | winter mesh differs from spring: " + differs +
+        " (" + cold + " frozen columns)");
+      return build({ seed, cx, cz, day: 0, edits: withEdit });
+    }).then(m => {
+      const d = meshBytesDiffer(m, edited);
+      H.check("a request's edits are in the worker's mesh", !d && !!meshBytesDiffer(m, spring),
+        d || "identical to the fallback with the edit");
+      return build({ seed, cx, cz, day: 0, edits: [] });
+    }).then(m => {
+      const d = meshBytesDiffer(m, spring);
+      const bytes = new Uint8Array(m.data);
+      H.check("an edit taken back is gone from the next worker mesh",
+        !d && bytes[li] !== STONE,
+        (d ? "differs in " + d : "identical to the untouched fallback") + " | cell " + [ex, ey, ez].join(",") +
+        " reads " + ((MC.BLOCKS[bytes[li]] || { name: "air" }).name));
+    });
+  }
+})();
+</script></body></html>

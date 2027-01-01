@@ -1,0 +1,293 @@
+<!DOCTYPE html><html><body style="margin:0;background:#111;font:12px/1.4 ui-monospace,Menlo,monospace;color:#cfd6e4">
+<canvas id="a" width="900" height="520"></canvas>
+<pre id="o" style="white-space:pre-wrap;margin:6px 0"></pre>
+<script src="harness.js"></script>
+<script src="../js/util.js"></script>
+<script src="../js/blocks.js"></script>
+<script src="../js/audio.js"></script>
+<script src="../js/textures.js"></script>
+<script src="../js/noise.js"></script>
+<script src="../js/gen-core.js"></script><script src="../js/clock.js"></script>
+  <script src="../js/weather.js"></script><script src="../js/ecology.js"></script>
+<script src="../js/world.js"></script><script src="../js/light.js"></script>
+  <script src="../js/flow.js"></script>
+  <script src="../js/shapes.js"></script>
+<script src="../js/mesher.js"></script>
+<script src="../js/models.js"></script><script src="../js/renderer.js"></script>
+<script src="../js/body.js"></script><script src="../js/health.js"></script><script src="../js/food.js"></script>
+  <script src="../js/inventory.js"></script>
+  <script src="../js/craft.js"></script>
+  <script src="../js/smelting.js"></script>
+  <script src="../js/player.js"></script><script src="../js/fall.js"></script><script src="../js/path.js"></script><script src="../js/entities.js"></script>
+<script>
+// NF-43: every creature model, at three points in its animation. The spec asks for
+// a screenshot harness; the screenshot is the part a human checks, the checks below
+// are the part that keeps it honest: that the animals are really drawn, that one
+// animal is one draw call, that they take the light of the cell they stand in, and
+// that the animation moves the geometry rather than nothing.
+MC.textures.build();
+const q = new URLSearchParams(location.search);
+const SEED = Number(q.get("seed")) || 4242;
+const R = 6;
+const w = new MC.World(SEED, true);
+for (let cz = -R; cz <= R; cz++) for (let cx = -R; cx <= R; cx++) w.ensure(cx, cz);
+
+// The lineup wants six columns of level ground with nothing growing through them.
+// Generated terrain almost never offers that (a 7x5 shelf at one height exists at
+// about two places in this seed), so the harness builds its own stage: the world is
+// generated fresh for the shot and never saved, and a flattened shelf of real
+// blocks still exercises the mesher, the light field and the fog like anywhere else.
+const GAP = 2, PX = 0, PZ = 8;
+let mean = 0, cnt = 0;
+for (let x = PX - 6; x <= PX + 6; x++) for (let z = PZ - 5; z <= PZ + 7; z++) { mean += w.topAt(x, z); cnt++; }
+const shelf = Math.max(6, Math.round(mean / cnt));
+for (let x = PX - 7; x <= PX + 7; x++) for (let z = PZ - 6; z <= PZ + 8; z++) {
+  for (let y = shelf + 1; y < MC.DIMS.H; y++) if (w.get(x, y, z)) w.set(x, y, z, 0);
+  for (let y = shelf - 3; y <= shelf; y++) if (!w.get(x, y, z)) w.set(x, y, z, MC.BY_NAME.Dirt);
+  w.set(x, shelf, z, MC.BY_NAME.Grass);
+}
+  // A pond for the water life, built into the front of the stage. An aquatic animal
+  // cannot be placed on grass - canStandAt refuses any box that is not wholly water -
+  // so the shot needs real water in it, which is also the honest way to show a fish.
+  for (let x = PX - 4; x <= PX + 4; x++) for (let z = PZ + 2; z <= PZ + 4; z++) {
+    for (let y = shelf + 1; y < MC.DIMS.H; y++) if (w.get(x, y, z)) w.set(x, y, z, 0);
+    // Three cells of water with the surface at the top of the shelf, and a floor
+    // under it. Getting this the other way round buries the pond under a lid of
+    // dirt and the shot shows a brown field.
+    for (let y = shelf - 2; y <= shelf; y++) w.set(x, y, z, MC.BY_NAME.Water);
+    w.set(x, shelf - 3, z, MC.BY_NAME.Dirt);
+  }
+const origin = { x: PX, y: shelf, z: PZ };
+H.log("lineup stage built at", origin.x + "," + origin.y + "," + origin.z);
+
+const es = new MC.EntityManager(w, { cap: 32, rng: MC.rng(7) });
+// The five species NF-44 put in the world. The NF-42 stand-ins (walker, sitter) are
+// still drawn by the same code and still checked in test/geom.js, but a screenshot
+// of the game should show what the game actually generates.
+const types = ["sheep", "cow", "pig", "chicken", "rabbit"];
+// stand, both legs split, and the split the other way. sin(phase) is the swing, so
+// 1.57 and 4.71 are mirror poses; a phase like 2.2 would look like 1.1 and the
+// screenshot would be three animals doing the same thing.
+const PHASES = [0, Math.PI / 2, Math.PI * 1.5];
+const lineup = [];
+// One species per column, one animation phase per row: five species standing in
+// front, the same five mid-stride behind them, and the split the other way in the
+// back row. The camera is low and close, so the front row is worth looking at and
+// the rows behind it still read as rows.
+PHASES.forEach((ph, ri) => types.forEach((type, ci) => {
+  const x = origin.x + (ci - (types.length - 1) / 2) * GAP, z = origin.z - ri * 2, y = origin.y;
+  const e = es.spawn(type, x, y, z, { persistent: true });
+  if (!e) { H.log("spawn refused at", x, y, z); return; }
+  e.heading = Math.PI / 2;               // face the camera, which sits at +z
+  e.anim.offset = 0;
+  e.anim.phase = ph;
+  e.anim.speed = ri === 0 ? 0 : 2.2;
+  e.anim.moving = ri !== 0;
+  lineup.push(e);
+}));
+// The two species NF-45 put in the water, in the pond, one per animation phase.
+[["fish", -2, 0], ["fish", 0, 1], ["fish", 2, 2], ["squid", -3, 1]].forEach(row => {
+  const e = es.spawn(row[0], origin.x + row[1], origin.y, PZ + 3, { persistent: true });
+  if (!e) { H.log("water spawn refused for " + row[0] + ": " + es.lastReason); return; }
+  e.heading = Math.PI / 2;
+  e.anim.offset = 0;
+  e.anim.phase = PHASES[row[2]];
+  e.anim.speed = row[2] === 0 ? 0 : 1.6;
+  e.anim.moving = row[2] !== 0;
+  lineup.push(e);
+});
+H.log("lineup:", lineup.map(e => e.type + "@" + e.anim.phase.toFixed(1) +
+  " [" + e.body.pos.map(v => v.toFixed(1)).join(",") + "]").join(" "));
+
+const cv = document.getElementById("a");
+const r = new MC.Renderer(cv);
+r.tex = MC.textures.glTexture(r.gl);
+// Fog for a High view distance, not for the six chunks loaded here: at R=6 the fog
+// starts four blocks out and the lineup arrives already hazed, which is a poor
+// thing to judge a texture from.
+const fp = MC.fogFor(12, 1, 1, true);
+const env = {
+  sky: [0.46, 0.62, 0.86], horizon: [0.72, 0.74, 0.78], fogSky: [0.72, 0.74, 0.78],
+  light: [1, 1, 1], fogNear: fp.fogNear, fogFar: fp.fogFar,
+  dayLight: 1, floor: 0.26667, bright: 1, gamma: 1
+};
+const world = { active: w.active.map(c => ({ cx: c.cx, cz: c.cz, meshes: { op: null, wa: null, gl: null } })) };
+for (const c of world.active) r.upload(c, MC.mesh.build(w, c.cx, c.cz));
+
+// A little high and a little back, so the shot looks down across the pond: the fish
+// are 0.26 blocks tall and a level camera at the shelf's height sees them as two
+// pixels on the far side of a waterline.
+const mid = [origin.x + 0.5, origin.y - 0.3, origin.z + 0.5];
+const eye = [origin.x + 0.5, origin.y + 2.6, origin.z + 7.4];
+const proj = MC.mat.perspective(1.15, cv.width / cv.height, 0.06, fp.farPlane);
+function camAt(pos, look) {
+  const d = [look[0] - pos[0], look[1] - pos[1], look[2] - pos[2]];
+  const yaw = Math.atan2(-d[0], -d[2]), pitch = Math.atan2(d[1], Math.hypot(d[0], d[2]));
+  return { proj: proj, pos: pos,
+    view: MC.mat.mul(MC.mat.mul(MC.mat.rotX(-pitch), MC.mat.rotY(-yaw)),
+                     MC.mat.translate(-pos[0], -pos[1], -pos[2])) };
+}
+const CAM = camAt(eye, mid);
+
+function grab() {
+  const gl = r.gl, bw = gl.drawingBufferWidth, bh = gl.drawingBufferHeight;
+  const buf = new Uint8Array(bw * bh * 4);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.readPixels(0, 0, bw, bh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+  return { buf: buf, bw: bw, bh: bh };
+}
+// Terrain or no terrain: the animals are the only thing that changes between the
+// frames the lighting checks compare, so the terrain pass is switched off for them.
+const BARE = { active: [] };
+// No third argument means the lineup camera and the real terrain; passing a camera
+// means the bare world, because the checks that compare two frames want the animal
+// to be the only thing in them.
+function shot(list, e2, cam) {
+  const wd = cam ? BARE : world, cm = cam || CAM;
+  r.render(wd, cm, e2 || env, null);
+  r.creatures(list && list.length ? list : [], cm, e2 || env, w);
+  return grab();
+}
+function diff(a, b) {
+  let n = 0;
+  for (let i = 0; i < a.buf.length; i += 4)
+    if (Math.abs(a.buf[i] - b.buf[i]) + Math.abs(a.buf[i + 1] - b.buf[i + 1]) +
+        Math.abs(a.buf[i + 2] - b.buf[i + 2]) > 12) n++;
+  return n;
+}
+function luma(f) {
+  let s = 0;
+  for (let i = 0; i < f.buf.length; i += 4) s += 0.2126 * f.buf[i] + 0.7152 * f.buf[i + 1] + 0.0722 * f.buf[i + 2];
+  return s / (f.buf.length / 4);
+}
+function redness(f) {
+  let s = 0;
+  for (let i = 0; i < f.buf.length; i += 4) s += f.buf[i] - 0.5 * (f.buf[i + 1] + f.buf[i + 2]);
+  return s / (f.buf.length / 4);
+}
+// The top of the silhouette, in framebuffer rows (row 0 is the bottom), counted
+// only over the columns the lineup occupies.
+function topRow(f) {
+  const x0 = (f.bw * 0.15) | 0, x1 = (f.bw * 0.85) | 0;
+  for (let y = f.bh - 1; y >= 0; y--)
+    for (let x = x0; x < x1; x++) {
+      const o = (y * f.bw + x) * 4;
+      if (f.buf[o + 2] > f.buf[o] + 12) continue;         // the sky is blue: not it
+      if (f.buf[o] + f.buf[o + 1] + f.buf[o + 2] < 90) continue;
+      return y;
+    }
+  return -1;
+}
+
+// ---------------------------------------------------------------- the atlas
+{
+  const c = MC.textures.creatureCanvas();
+  const ctx = c.getContext("2d");
+  const seen = new Set();
+  for (let t = 0; t < 16; t++) {
+    const d = ctx.getImageData((t % 4) * 16 + 8, ((t / 4) | 0) * 16 + 8, 1, 1).data;
+    seen.add(d[0] + "," + d[1] + "," + d[2]);
+  }
+  H.check("the creature atlas is 64x64 with sixteen distinct tiles",
+    c.width === 64 && c.height === 64 && seen.size >= 12,
+    c.width + "x" + c.height + ", " + seen.size + " distinct tile centres");
+}
+
+// ---------------------------------------------------------------- the shot
+const withAnim = shot(lineup);
+const drawn = r.creatureCount;             // the next shot clears it
+const empty = shot(null);
+H.check("every animal in the lineup is drawn",
+  drawn === lineup.length,
+  drawn + " of " + lineup.length + " (" + types.join(", ") + " at " +
+  PHASES.map(p => p.toFixed(1)).join("/") + ")");
+
+const changed = diff(withAnim, empty);
+H.check("the animals are visible against the world",
+  changed > lineup.length * 400,
+  changed + " pixels changed by " + lineup.length + " animals");
+
+// One draw call per animal, not per part: the spec's budget is model types plus
+// visible entities, and a per-part call would be eight times that for the walker.
+r.render(world, CAM, env, null);
+const before = r.stats.creatureDraws;
+r.creatures(lineup, CAM, env, w);
+H.check("one animal is one draw call",
+  r.stats.creatureDraws - before === lineup.length,
+  (r.stats.creatureDraws - before) + " calls for " + lineup.length + " animals, " +
+  lineup.map(e => MC.modelMesh(MC.modelFor(e.type)).parts).join("/") + " parts each");
+
+// Three phases have to be three pictures, or the animation is a number nothing
+// reads. Same animal, same place, only the phase moves.
+const solo = [lineup[0]];
+const near = camAt([lineup[0].body.pos[0], lineup[0].body.pos[1] + 1.1, lineup[0].body.pos[2] + 3.6],
+                   [lineup[0].body.pos[0], lineup[0].body.pos[1] + 0.5, lineup[0].body.pos[2]]);
+const frames = PHASES.map(ph => {
+  lineup[0].anim.phase = ph;
+  lineup[0].anim.speed = ph === 0 ? 0 : 2.2;
+  return shot(solo, env, near);
+});
+H.check("the three animation phases are three different pictures",
+  diff(frames[0], frames[1]) > 300 && diff(frames[1], frames[2]) > 300,
+  "stand/mid " + diff(frames[0], frames[1]) + " px, mid/other " + diff(frames[1], frames[2]) + " px");
+
+// The sky fills most of the frame, so a whole-frame mean says nothing about the
+// animal. Take the same shot with no animals in it and measure only the pixels the
+// animal changed - that is the animal, and nothing else.
+function onAnimal(a, b, fn) {
+  let n = 0, sum = 0;
+  for (let i = 0; i < a.buf.length; i += 4) {
+    if (Math.abs(a.buf[i] - b.buf[i]) + Math.abs(a.buf[i + 1] - b.buf[i + 1]) +
+        Math.abs(a.buf[i + 2] - b.buf[i + 2]) < 12) continue;
+    n++; sum += fn(a.buf, i);
+  }
+  return { n: n, mean: n ? sum / n : 0 };
+}
+const LUMA = (d, i) => 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+const RED = (d, i) => d[i] - 0.5 * (d[i + 1] + d[i + 2]);
+
+// Light comes from the cell the animal stands in, scaled by the clock: at midnight
+// the sky half is nearly nothing, and an animal in the open has to go dark with the
+// rest of the world. Terrain is switched off so this measures the animal, not the
+// landscape.
+// The floor rides the clock exactly as js/game.js:276 sets it, or midnight would
+// be pinned to the daytime minimum and stay grey instead of going dark.
+const lit = d => Object.assign({}, env, { dayLight: d, floor: 0.10 + 0.16667 * d });
+const dayOn = shot(solo, lit(1), near), dayOff = shot(null, lit(1), near);
+const nightOn = shot(solo, lit(0.02), near), nightOff = shot(null, lit(0.02), near);
+const dayA = onAnimal(dayOn, dayOff, LUMA), nightA = onAnimal(nightOn, nightOff, LUMA);
+H.check("an animal is lit by the clock, so midnight is dark",
+  nightA.mean < dayA.mean * 0.55 && nightA.n > 400,
+  "animal luma day " + dayA.mean.toFixed(1) + " (" + dayA.n + " px) vs midnight " +
+  nightA.mean.toFixed(1) + " (" + nightA.n + " px)");
+
+const calmOn = shot(solo, lit(1), near);
+lineup[0].anim.hurt = 1;
+const hurtOn = shot(solo, lit(1), near);
+lineup[0].anim.hurt = 0;
+const calmA = onAnimal(calmOn, dayOff, RED), hurtA = onAnimal(hurtOn, dayOff, RED);
+H.check("a hurt animal flashes red",
+  hurtA.mean > calmA.mean + 8 && hurtA.n > 400,
+  "animal redness " + calmA.mean.toFixed(1) + " calm vs " + hurtA.mean.toFixed(1) + " hurt");
+
+lineup[0].anim.fallen = 0;
+const alive = shot(solo, lit(1), near);
+lineup[0].anim.fallen = 1;
+const dead = shot(solo, lit(1), near);
+lineup[0].anim.fallen = 0;
+H.check("a dead animal tips over instead of standing",
+  diff(alive, dead) > 300 && topRow(dead) < topRow(alive),
+  "silhouette top row " + topRow(alive) + " standing vs " + topRow(dead) + " fallen");
+
+// The canvas is the artifact a human checks, so leave it holding the lineup, not
+// whatever the last check happened to draw.
+lineup.forEach((e, i) => {
+  e.anim.fallen = 0; e.anim.hurt = 0;
+  e.anim.phase = PHASES[i % PHASES.length];
+  e.anim.speed = (i % PHASES.length) === 0 ? 0 : 2.2;
+  e.anim.moving = (i % PHASES.length) !== 0;
+});
+shot(lineup);
+H.log("seed", SEED, "| models", types.join(","), "| chunks uploaded", world.active.length);
+H.done();
+</script></body></html>

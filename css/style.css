@@ -1,0 +1,544 @@
+:root {
+  --ink: #f2f2f0;
+  --dim: rgba(242, 242, 240, 0.55);
+  --panel: rgba(16, 18, 22, 0.82);
+  --line: rgba(255, 255, 255, 0.14);
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #0b0d10;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+}
+
+canvas#gl {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: default;
+}
+
+body.playing canvas#gl { cursor: none; }
+
+#tint {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background: rgba(38, 92, 152, 0.36);
+  opacity: 0;
+  transition: opacity 0.35s ease;
+}
+body.underwater #tint { opacity: 1; }
+
+#hud {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+body.playing #hud { opacity: 1; }
+
+/* crosshair */
+#crosshair {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 18px;
+  height: 18px;
+  transform: translate(-50%, -50%);
+  mix-blend-mode: difference;
+}
+#crosshair::before, #crosshair::after {
+  content: "";
+  position: absolute;
+  background: #fff;
+}
+#crosshair::before { left: 8px; top: 0; width: 2px; height: 18px; }
+#crosshair::after { left: 0; top: 8px; width: 18px; height: 2px; }
+
+/* hotbar */
+#hotbar {
+  position: absolute;
+  left: 50%;
+  bottom: 26px;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 6px;
+  padding: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  backdrop-filter: blur(8px);
+}
+.slot {
+  position: relative;
+  width: 46px;
+  height: 46px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+  display: grid;
+  place-items: center;
+  transition: transform 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+}
+.slot canvas { image-rendering: pixelated; width: 32px; height: 32px; }
+.slot .num {
+  position: absolute;
+  top: 3px;
+  left: 5px;
+  font-size: 9px;
+  color: var(--dim);
+}
+/* NF-05: which page of the palette is on screen, and the slots past the end of a
+   short palette (they stay in the row so the bar never changes width). */
+#pagetag {
+  position: absolute;
+  left: 50%;
+  bottom: 8px;
+  transform: translateX(-50%);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--dim);
+}
+.slot.empty { opacity: 0.25; }
+.slot.active {
+  border-color: rgba(255, 255, 255, 0.75);
+  background: rgba(255, 255, 255, 0.12);
+  transform: translateY(-4px);
+}
+
+/* corner readouts */
+#stats, #clock, #perf {
+  position: absolute;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--dim);
+  line-height: 1.6;
+  padding: 6px 10px;
+  background: rgba(14, 16, 20, 0.5);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 8px;
+}
+#stats { left: 16px; bottom: 18px; }
+#clock { right: 16px; top: 16px; text-align: right; }
+/* NF-15: the map is off until N. It hangs under the clock so the two never
+   trade places, and it is a canvas rather than a WebGL pass - the map is 16k
+   cells, not a scene. */
+#mapbox { position: absolute; right: 16px; top: 62px; display: none; }
+body.mapon #mapbox { display: block; }
+#minimap {
+  width: 128px; height: 128px;
+  background: rgba(14, 16, 20, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 8px;
+  image-rendering: pixelated;
+}
+#bearing {
+  margin-top: 4px; text-align: right;
+  font-size: 11px; letter-spacing: 0.04em; color: var(--dim);
+}
+/* NF-16: the nearest mark, under the heading. Same line style, so the two read
+   as one block of text rather than two widgets. */
+#waypointHud {
+  margin-top: 2px; text-align: right;
+  font-size: 11px; letter-spacing: 0.04em; color: rgba(255, 236, 150, 0.85);
+}
+body.hudhidden #mapbox { display: none; }
+/* NF-14: the debug panel is off until F3. It sits opposite the clock so it never
+   covers the coordinates the plain HUD already shows. */
+#perf { left: 16px; top: 16px; display: none; }
+body.debug #perf { display: block; }
+/* F1 hides everything except the crosshair - the screenshot key next to it is the
+   reason to want that. Later than the rules above, so it wins over body.debug. */
+body.hudhidden #hotbar,
+body.hudhidden #stats,
+body.hudhidden #perf,
+body.hudhidden #clock { display: none; }
+#clock .bar {
+  display: inline-block;
+  width: 70px;
+  height: 3px;
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 2px;
+  vertical-align: middle;
+  margin-left: 8px;
+  position: relative;
+  overflow: hidden;
+}
+#clock .bar i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--ink);
+  display: block;
+}
+
+/* overlay menu */
+#overlay {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: radial-gradient(120% 90% at 50% 0%, rgba(10,12,16,0.55), rgba(6,7,9,0.92));
+  backdrop-filter: blur(3px);
+  transition: opacity 0.25s ease;
+}
+#overlay.hidden { opacity: 0; visibility: hidden; pointer-events: none; transition: opacity 0.25s ease, visibility 0s linear 0.25s; }
+
+.panel {
+  min-width: 320px;
+  max-width: 88vw;
+  /* The menu is taller than a short window (world picker + seed + meta + five
+     sliders), and it had no way to reach the bottom. Scroll inside the card. */
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  padding: 28px 32px 22px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  text-align: center;
+}
+.panel h1 {
+  margin: 0;
+  font-size: 30px;
+  letter-spacing: 0.34em;
+  font-weight: 600;
+  text-indent: 0.34em;
+}
+.panel .tag { margin: 4px 0 20px; font-size: 11px; color: var(--dim); letter-spacing: 0.14em; text-transform: uppercase; }
+.panel button {
+  font: inherit;
+  font-size: 13px;
+  letter-spacing: 0.08em;
+  color: #0b0d10;
+  background: var(--ink);
+  border: 0;
+  border-radius: 8px;
+  padding: 11px 22px;
+  cursor: pointer;
+}
+.panel button:hover { transform: translateY(-1px); }
+.keys {
+  margin-top: 20px;
+  display: grid;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--dim);
+  text-align: left;
+}
+.keys b { color: var(--ink); font-weight: 600; }
+.hint { margin: 16px 0 0; font-size: 10px; color: rgba(242,242,240,0.38); }
+
+/* world slots (Tier 3 Stage 2) */
+.slots {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 8px;
+  font-size: 11px;
+  text-align: left;
+}
+.slotrow { display: flex; align-items: center; gap: 8px; }
+.slotrow label { color: var(--dim); }
+.slots select {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  font-size: 11px;
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 7px 8px;
+  cursor: pointer;
+}
+.slots select option { background: #14171c; color: var(--ink); }
+/* T-19: the seed box sits where a select would, and takes the same space. */
+.slots input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  font-size: 11px;
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 7px 8px;
+}
+.slots input::placeholder { color: var(--dim); }
+.slots input:focus { outline: none; border-color: var(--accent); }
+.slotbtns { display: flex; gap: 8px; }
+/* NF-04: the picker sits behind the Import button. It has to stay in the DOM for
+   .click() to open it, so it is shrunk to a point rather than removed. */
+#importFile { width: 1px; height: 1px; opacity: 0; border: 0; padding: 0; margin: 0; }
+.panel button.ghost {
+  flex: 1;
+  background: transparent;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  padding: 8px 10px;
+  font-size: 11px;
+}
+.panel button.ghost:hover { background: rgba(255, 255, 255, 0.08); transform: none; }
+.panel button.ghost:disabled { opacity: 0.35; cursor: default; }
+.slotnote { margin: 0; font-size: 10px; color: rgba(242, 242, 240, 0.38); }
+
+/* world metadata (Tier 3 Stage 3) */
+.worldmeta {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 8px;
+  font-size: 11px;
+  text-align: left;
+}
+.metarow { display: flex; align-items: center; gap: 8px; }
+.metarow label { color: var(--dim); }
+.worldmeta input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  font-size: 11px;
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 7px 8px;
+}
+.worldmeta input[type="text"]:focus {
+  outline: none;
+  border-color: rgba(255, 255, 255, 0.45);
+  background: rgba(255, 255, 255, 0.08);
+}
+.metarow button.ghost { flex: 0 0 auto; }
+.metainfo { margin: 0; font-size: 10px; color: rgba(242, 242, 240, 0.38); }
+
+/* NF-16: the mark list. It reuses the world-meta panel's shape - same border,
+   same type size - because in the menu it is the same kind of thing: a fact
+   about this world. */
+.waypoints {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 8px;
+  font-size: 11px;
+  text-align: left;
+}
+.wplist { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.wplist li { display: flex; align-items: center; gap: 8px; }
+.wplist input[type="text"] {
+  flex: 1 1 90px;
+  min-width: 0;
+  font: inherit;
+  font-size: 11px;
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 6px 8px;
+}
+.wplist input[type="text"]:focus {
+  outline: none;
+  border-color: rgba(255, 255, 255, 0.45);
+  background: rgba(255, 255, 255, 0.08);
+}
+.wplist .wpwhere { flex: 1 1 auto; font-size: 10px; color: rgba(242, 242, 240, 0.42); }
+.wplist button.ghost { flex: 0 0 auto; }
+
+/* settings sliders */
+.settings {
+  margin-top: 16px;
+  display: grid;
+  gap: 8px;
+  font-size: 11px;
+  text-align: left;
+}
+.settings label {
+  color: var(--dim);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.settings span {
+  color: var(--ink);
+  min-width: 36px;
+  text-align: right;
+}
+.settings input[type="range"] {
+  flex: 1;
+  accent-color: var(--ink);
+  cursor: pointer;
+}
+/* T-18: the two on/off settings sit side by side under the sliders */
+.settings .checks {
+  display: flex;
+  gap: 18px;
+  align-items: center;
+}
+.settings .checks label { gap: 6px; }
+.settings input[type="checkbox"] {
+  accent-color: var(--ink);
+  cursor: pointer;
+}
+
+/* NF-28: the quality preset row. The picked preset is the solid one; the sliders
+   under it stay live, so a preset is a shortcut and not a lock. */
+.settings .prow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.settings .prow > span {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  color: var(--dim);
+}
+.settings .prow button {
+  padding: 6px 10px;
+  font-size: 10px;
+  background: transparent;
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px rgba(242, 242, 240, 0.35);
+}
+.settings .prow button.on {
+  background: var(--ink);
+  color: #0b0d10;
+  box-shadow: none;
+}
+
+#toast {
+  position: fixed;
+  left: 50%;
+  bottom: 92px;
+  transform: translate(-50%, 6px);
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  padding: 7px 14px;
+  border-radius: 8px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+#toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+/* ---------- NF-17: interface size, crosshair, motion, the key list ---------- */
+/* The overlay scales; the canvas does not. Scaling the canvas would change what is
+   rendered, not what is written on top of it, and the resolution slider already
+   owns that. */
+#hud, #menu, #toast, #debug { zoom: var(--uiscale, 1); }
+
+/* The crosshair is white on a difference blend, so its "contrast" is how much of
+   the colour underneath it survives. */
+#crosshair { opacity: var(--crossalpha, 0.85); }
+body[data-crosshair="dot"] #crosshair::before { left: 8px; top: 8px; width: 2px; height: 2px; }
+body[data-crosshair="dot"] #crosshair::after { display: none; }
+body[data-crosshair="ring"] #crosshair::before {
+  left: 3px; top: 3px; width: 12px; height: 12px;
+  background: transparent; border: 2px solid #fff;
+  box-sizing: border-box; border-radius: 50%;
+}
+body[data-crosshair="ring"] #crosshair::after { display: none; }
+
+/* Reduced motion. The camera bob is turned off in the sim as well (G.calm), which
+   is the motion that actually makes people ill; this part is the sliding chrome. */
+body.calm #hud, body.calm #toast, body.calm #menu, body.calm .slot { transition: none !important; }
+
+.keys {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 8px;
+  font-size: 11px;
+  text-align: left;
+}
+.keylist { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.keylist li { display: flex; align-items: center; gap: 8px; }
+.keyname { flex: 1 1 auto; color: rgba(242, 242, 240, 0.72); }
+.keybinds { flex: 0 0 auto; display: flex; gap: 4px; }
+button.kb {
+  font: inherit;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  padding: 3px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  background: rgba(242, 242, 240, 0.06);
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+button.kb:hover { background: rgba(242, 242, 240, 0.13); }
+button.kb.add { min-width: 24px; color: rgba(242, 242, 240, 0.5); }
+button.kb.armed {
+  background: rgba(255, 236, 150, 0.16);
+  border-color: rgba(255, 236, 150, 0.5);
+  color: #ffec96;
+}
+
+/* NF-18: health, damage and respawn. Ten hearts above the hotbar, and an air bar
+   that only exists while there is water in your face. */
+#vitals {
+  position: fixed;
+  left: 16px;
+  bottom: 58px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  pointer-events: none;
+}
+#food { display: flex; gap: 3px; }
+#food i {
+  width: 9px; height: 9px; border-radius: 2px;
+  background: #3a2a1a; box-shadow: inset 0 0 0 1px rgba(0,0,0,0.4);
+}
+#food i.full { background: #b07a3c; box-shadow: inset 0 1px 0 rgba(255,255,255,0.25); }
+#food i.half { background: linear-gradient(90deg, #b07a3c 50%, #3a2a1a 50%); }
+#hearts { display: flex; gap: 3px; }
+#hearts i {
+  width: 11px; height: 10px;
+  background: #3a1d22;
+  border: 1px solid rgba(0,0,0,0.55);
+  border-radius: 2px 2px 3px 3px;
+}
+.crafting { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.crafting .lbl { color: var(--dim); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+.cgrid { display: grid; grid-template-columns: repeat(2, 46px); grid-template-rows: repeat(2, 26px); gap: 4px; }
+.cgrid .cell { width: 46px; height: 26px; font-size: 10px; padding: 0; }
+.cout { min-width: 92px; color: #e8e3d8; }
+.craftnote { flex-basis: 100%; margin: 2px 0 0; color: var(--dim); font-size: 11px; }
+.slot .count { position: absolute; right: 3px; bottom: 1px; font: 10px/1 var(--mono); color: #e8e3d8; text-shadow: 0 1px 0 #000; }
+.slot.depleted { opacity: 0.45; }
+#hearts i.full { background: #c0392b; box-shadow: inset 0 1px 0 rgba(255,255,255,0.28); }
+#hearts i.half { background: linear-gradient(90deg, #c0392b 50%, #3a1d22 50%); }
+#air { height: 8px; width: 110px; background: rgba(0,0,0,0.45); border: 1px solid rgba(255,255,255,0.12); border-radius: 4px; overflow: hidden; }
+#air[hidden] { display: none; }
+#airFill { height: 100%; width: 100%; background: #4a90c9; }
+#death { z-index: 6; }
+#death h2 { letter-spacing: 0.14em; color: #d9584a; }
+
+/* NF-55: the chest panel. Two columns of stacks, not a 36-slot grid - the record is
+   stacks, and a grid of mostly empty squares is a lot of clicking to see four items. */
+#chestPanel { position: absolute; left: 50%; top: 18%; transform: translateX(-50%);
+  display: flex; gap: 18px; padding: 12px 14px; background: rgba(12,14,18,.92);
+  border: 1px solid rgba(255,255,255,.12); border-radius: 6px; }
+#chestPanel.hidden { display: none; }
+#chestPanel h3 { margin: 0 0 6px; font-size: 11px; letter-spacing: .08em;
+  text-transform: uppercase; color: rgba(255,255,255,.55); }
+#chestPanel .chestcol { min-width: 150px; }
+#chestPanel button.kb { display: block; width: 100%; margin: 2px 0; text-align: left; }
+#chestPanel .chestnote { margin: 0; font-size: 11px; color: rgba(255,255,255,.4); }

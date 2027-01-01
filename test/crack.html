@@ -1,0 +1,42 @@
+<!DOCTYPE html><html><body style="margin:0;background:#111;font:12px/1.4 ui-monospace,Menlo,monospace;color:#cfd6e4">
+<style>.v { display: inline-block; margin: 2px; vertical-align: top; }</style>
+<div class="v"><canvas id="a" width="300" height="300"></canvas><div class="cap">no crack</div></div>
+<div class="v"><canvas id="b" width="300" height="300"></canvas><div class="cap">25%</div></div>
+<div class="v"><canvas id="c" width="300" height="300"></canvas><div class="cap">50%</div></div>
+<div class="v"><canvas id="d" width="300" height="300"></canvas><div class="cap">90%</div></div>
+<pre id="o" style="white-space:pre-wrap;margin:6px"></pre>
+<script src="../js/util.js"></script><script src="../js/blocks.js"></script>
+<script src="../js/audio.js"></script><script src="../js/textures.js"></script>
+<script src="../js/noise.js"></script><script src="../js/gen-core.js"></script><script src="../js/clock.js"></script>
+  <script src="../js/weather.js"></script><script src="../js/ecology.js"></script>
+<script src="../js/world.js"></script><script src="../js/light.js"></script><script src="../js/shapes.js"></script>
+<script src="../js/mesher.js"></script><script src="../js/models.js"></script><script src="../js/renderer.js"></script>
+<script>
+// Visual check for the hold-to-break crack overlay (F-05): the same stone block,
+// aimed at from standing height, at four fractions of its hardness.
+MC.textures.build();
+const w = new MC.World(4242);
+const day = { sky: [0.53, 0.72, 0.92], light: [1, 0.98, 0.94], fogNear: 40, fogFar: 118 };
+const s = w.spawn();
+const bx = Math.round(s.x) + 2, bz = Math.round(s.z), by = w.topAt(bx, bz);
+w.set(bx, by, bz, MC.BY_NAME.Stone);
+// forward = (-sin yaw, -cos yaw): yaw = -PI/2 looks along +x, at the block
+const eye = [bx - 0.6, by + 1.7, bz + 0.5];
+const pitch = -0.62, yaw = -Math.PI / 2;
+document.getElementById("o").textContent =
+  "block " + bx + "," + by + "," + bz + " = " + MC.BLOCKS[w.get(bx, by, bz)].name +
+  " | eye " + eye.map(v => v.toFixed(1)).join(",") + " | pitch " + pitch.toFixed(2);
+[0, 0.25, 0.5, 0.9].forEach((frac, k) => {
+  const cv = document.getElementById("abcd"[k]);
+  const r = new MC.Renderer(cv);
+  r.tex = MC.textures.glTexture(r.gl);
+  const world = { active: w.active.map(c => ({ cx: c.cx, cz: c.cz, meshes: { op: null, wa: null, gl: null } })) };
+  for (const c of world.active) r.upload(c, MC.mesh.build(w, c.cx, c.cz));
+  const proj = MC.mat.perspective(1.05, 1, 0.06, 200);
+  const view = MC.mat.mul(MC.mat.mul(MC.mat.rotX(-pitch), MC.mat.rotY(-yaw)), MC.mat.translate(-eye[0], -eye[1], -eye[2]));
+  if (frac > 0) r.setBreakTargets([{ x: bx, y: by, z: bz, progress: frac }]);
+  r.render(world, { proj, view, pos: eye }, day, [bx, by, bz]);
+});
+document.title = "CRACK VISUAL";
+</script>
+</body></html>

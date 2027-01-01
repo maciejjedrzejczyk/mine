@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>MINE — a minimalist block world</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="tint"></div>
+
+<div id="hud">
+  <div id="crosshair"></div>
+  <div id="hotbar"></div>
+  <div id="pagetag"></div>
+  <div id="stats"></div>
+  <div id="perf"></div>
+  <div id="clock"></div>
+  <div id="mapbox"><canvas id="minimap" width="128" height="128"></canvas><div id="bearing"></div><div id="waypointHud"></div></div>
+  <div id="vitals"><div id="hearts"></div><div id="food"></div><div id="air"><div id="airFill"></div></div></div><div id="chestPanel" class="hidden"><div class="chestcol"><h3>Chest</h3><div id="chestList"></div></div><div class="chestcol"><h3>Pack</h3><div id="chestPack"></div></div><p class="chestnote" id="chestNote">click a stack to move it</p></div>
+</div>
+
+<div id="death" class="hidden">
+  <div class="panel">
+    <h2>You died</h2>
+    <p class="metainfo" id="deathCause"></p>
+    <p><button id="respawnSpawn">Respawn at spawn</button> <button id="respawnMark" hidden>Respawn at the mark</button></p>
+    <p class="metainfo" id="deathNote"></p>
+  </div>
+</div>
+
+<div id="overlay">
+  <div class="panel">
+    <h1>MINE</h1>
+    <p class="tag">a minimalist block world</p>
+    <button id="play">Click to play</button>
+    <div class="crafting">
+      <span class="lbl">Craft</span>
+      <div id="craftGrid" class="cgrid"></div>
+      <span class="lbl">=</span>
+      <span id="craftOut" class="cout">\u2014</span>
+      <button id="craftGo">Make it</button>
+      <button id="craftClear">Empty grid</button>
+      <p class="craftnote" id="craftNote">Two by two, in any order.</p>
+    </div>
+    <div class="keys">
+      <div><b>WASD</b> move</div>
+      <div><b>Space</b> jump / swim</div>
+      <div><b>Shift</b> sneak, or sink while flying &nbsp; <b>Ctrl</b> or double-tap <b>W</b> sprint</div>
+      <div><b>F</b> fly (creative) · double-tap <b>Space</b> too</div>
+      <div><b>Left / Right click</b> break / place</div>
+      <div><b>Middle click</b> pick block</div>
+      <div><b>1–9 / wheel</b> block · <b>0 / -</b> page · <b>Q</b> last used</div>
+      <div><b>T</b> time &nbsp; <b>Shift+R</b> re-roll seed &nbsp; <b>M</b> mute &nbsp; <b>N</b> map &nbsp; <b>B</b> mark a spot &nbsp; <b>G</b> feed · <b>V</b> creative/survival &nbsp; <b>C</b> shear &nbsp; <b>L</b> lead &nbsp; <b>J</b> name &nbsp; <b>H</b> eat &nbsp; <b>Esc</b> menu</div>
+      <div><b>F3</b> debug panel &nbsp; <b>F1</b> hide HUD &nbsp; <b>F2</b> screenshot</div>
+    </div>
+    <div class="slots" id="slotPanel">
+      <div class="slotrow">
+        <label for="slotSelect">World</label>
+        <select id="slotSelect"></select>
+      </div>
+      <div class="slotrow">
+        <label for="newSeed">Seed</label>
+        <input id="newSeed" type="text" maxlength="32" placeholder="leave empty for a random one">
+      </div>
+      <div class="slotbtns">
+        <button id="slotNew" class="ghost" type="button">New world</button>
+        <button id="slotDelete" class="ghost" type="button">Delete</button>
+        <button id="slotExport" class="ghost" type="button">Export</button>
+        <button id="slotImport" class="ghost" type="button">Import</button>
+        <!-- NF-04: the file picker behind the Import button. It stays in the DOM
+             (display:none inputs cannot be opened programmatically in every
+             browser), it is just out of the way. -->
+        <input id="importFile" type="file" accept=".json,application/json" tabindex="-1">
+      </div>
+      <p class="slotnote" id="slotNote"></p>
+    </div>
+    <div class="worldmeta" id="metaPanel">
+      <div class="metarow">
+        <label for="worldName">Name</label>
+        <input id="worldName" type="text" maxlength="24" spellcheck="false" placeholder="world name">
+        <button id="metaRename" class="ghost" type="button">Rename</button>
+        <button id="metaReroll" class="ghost" type="button">Re-roll seed</button>
+      </div>
+      <p class="metainfo" id="metaInfo"></p>
+    </div>
+    <!-- NF-16: the marks. Each row is a name you can edit, where it is, how far
+         away it is from where you stopped, and the two things you do with it. -->
+    <div class="waypoints" id="waypointPanel">
+      <div class="metarow">
+        <label>Marks</label>
+        <button id="waypointAdd" class="ghost" type="button">Mark here</button>
+        <button id="waypointSpawn" class="ghost" type="button">Go to spawn</button>
+      </div>
+      <ul id="waypointList" class="wplist"></ul>
+      <p class="metainfo" id="waypointNote"></p>
+    </div>
+    <div class="settings" id="settingsPanel">
+      <div class="prow"><span>Quality</span>
+        <button type="button" id="qLow">Low</button>
+        <button type="button" id="qMed">Medium</button>
+        <button type="button" id="qHigh">High</button>
+        <button type="button" id="qUltra">Ultra</button>
+      </div>
+      <div><label>Render distance: <span id="rVal">8</span></label>
+        <input type="range" id="rSlider" min="3" max="12" value="8"></div>
+      <div><label>Fog density: <span id="dVal">1.0</span></label>
+        <input type="range" id="dSlider" min="0.5" max="3" step="0.1" value="1"></div>
+      <div><label>FOV: <span id="fVal">1.22</span></label>
+        <input type="range" id="fSlider" min="0.8" max="1.6" step="0.01" value="1.22"></div>
+      <div><label>Mouse: <span id="sVal">1.00</span></label>
+        <input type="range" id="sSlider" min="0.2" max="3" step="0.05" value="1"></div>
+      <div><label>Volume: <span id="vVal">100%</span></label>
+        <input type="range" id="vSlider" min="0" max="1" step="0.05" value="1"></div>
+      <div><label>Resolution: <span id="scaleVal">100%</span></label>
+        <input type="range" id="scaleSlider" min="60" max="100" step="5" value="100"></div>
+      <div><label>Particles: <span id="pVal">200</span></label>
+        <input type="range" id="pSlider" min="40" max="800" step="20" value="200"></div>
+      <div><label>Day length: <span id="dayVal">7 min</span></label>
+        <input type="range" id="daySlider" min="5" max="40" step="1" value="7"></div>
+      <div><label>Brightness: <span id="brightVal">1.00</span></label>
+        <input type="range" id="brightSlider" min="0.7" max="1.6" step="0.05" value="1"></div>
+      <div><label>Gamma: <span id="gammaVal">1.00</span></label>
+        <input type="range" id="gammaSlider" min="0.6" max="1.6" step="0.05" value="1"></div>
+      <div class="checks">
+        <label><input type="checkbox" id="timeFreeze"> Freeze time</label>
+        <label>Season
+          <select id="seasonSel">
+            <option value="-1">Turn</option>
+            <option value="0">Spring</option>
+            <option value="1">Summer</option>
+            <option value="2">Autumn</option>
+            <option value="3">Winter</option>
+          </select></label>
+        <label>Weather
+          <select id="weatherSel">
+            <option value="">Cycle</option>
+            <option value="clear">Clear</option>
+            <option value="cloudy">Cloudy</option>
+            <option value="rain">Rain</option>
+            <option value="snow">Snow</option>
+            <option value="storm">Storm</option>
+            <option value="clearing">Clearing</option>
+          </select></label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" id="dynOn" checked> Auto resolution</label>
+        <label><input type="checkbox" id="aaOn" checked> Anti-aliasing (reload)</label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" id="invertY"> Invert Y</label>
+        <label><input type="checkbox" id="bobOn" checked> View bob</label>
+      </div>
+      <!-- NF-17: the comfort row. None of it changes what is rendered, only how
+           much of it moves, how loud the crosshair is, and how big the words are. -->
+      <div class="checks">
+        <label>Crosshair
+          <select id="crossSel">
+            <option value="cross">Cross</option>
+            <option value="dot">Dot</option>
+            <option value="ring">Ring</option>
+          </select></label>
+        <label>Sprint
+          <select id="sprintSel">
+            <option value="hold">Hold</option>
+            <option value="toggle">Toggle</option>
+          </select></label>
+        <label><input type="checkbox" id="calmBox"> Reduced motion</label>
+      </div>
+      <div><label>Crosshair contrast: <span id="crossVal">85%</span></label>
+        <input type="range" id="crossSlider" min="0.2" max="1" step="0.05" value="0.85"></div>
+      <div><label>Interface size: <span id="uiVal">100%</span></label>
+        <input type="range" id="uiSlider" min="0.8" max="1.6" step="0.05" value="1"></div>
+    </div>
+    <!-- NF-17: every binding, listed so it can be moved. The rows are built by
+         js/keys.js's table, so a new action shows up here by itself. -->
+    <div class="keys" id="keyPanel">
+      <div class="metarow">
+        <label>Keys</label>
+        <button id="keyReset" class="ghost" type="button">Reset keys</button>
+      </div>
+      <ul id="keyList" class="keylist"></ul>
+      <p class="metainfo" id="keyNote"></p>
+    </div>
+    <p class="hint" id="hint">Progress saves automatically to this browser. Every key below can be rebound.</p>
+  </div>
+</div>
+
+<script src="js/util.js"></script>
+<script src="js/blocks.js"></script>
+<script src="js/audio.js"></script>
+<script src="js/textures.js"></script>
+<script src="js/noise.js"></script>
+<script src="js/gen-core.js"></script>
+<script src="js/keys.js"></script>
+<script src="js/clock.js"></script>
+  <script src="js/weather.js"></script><script src="js/ecology.js"></script>
+<script src="js/world.js"></script><script src="js/light.js"></script><script src="js/map.js"></script>
+  <script src="js/flow.js"></script>
+  <script src="js/shapes.js"></script>
+<script src="js/mesher.js"></script>
+<script src="js/models.js"></script><script src="js/renderer.js"></script>
+<script src="js/body.js"></script><script src="js/health.js"></script><script src="js/food.js"></script>
+  <script src="js/inventory.js"></script>
+  <script src="js/craft.js"></script>
+  <script src="js/smelting.js"></script>
+  <script src="js/player.js"></script><script src="js/fall.js"></script><script src="js/path.js"></script><script src="js/entities.js"></script>
+<script src="js/undo.js"></script>
+<script src="js/game.js"></script>
+</body>
+</html>

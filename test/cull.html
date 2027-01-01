@@ -1,0 +1,183 @@
+<!DOCTYPE html><html><body style="margin:0;background:#111;font:12px/1.4 ui-monospace,Menlo,monospace;color:#cfd6e4">
+<style>
+  .v { display: inline-block; margin: 2px; vertical-align: top; }
+  .cap { padding: 2px 4px; color: #cfd6e4; }
+</style>
+<div class="v"><canvas id="a" width="400" height="200"></canvas><div class="cap">generated cave, culling on</div></div>
+<div class="v"><canvas id="b" width="400" height="200"></canvas><div class="cap">generated cave, culling off</div></div>
+<div class="v"><canvas id="c" width="400" height="200"></canvas><div class="cap">solid rock, culling on</div></div>
+<div class="v"><canvas id="d" width="400" height="200"></canvas><div class="cap">solid rock, culling off</div></div>
+<pre id="o" style="white-space:pre-wrap;margin:6px"></pre>
+<script src="harness.js"></script>
+<script src="../js/util.js"></script>
+<script src="../js/blocks.js"></script>
+<script src="../js/audio.js"></script>
+<script src="../js/textures.js"></script>
+<script src="../js/noise.js"></script>
+<script src="../js/gen-core.js"></script><script src="../js/clock.js"></script>
+  <script src="../js/weather.js"></script><script src="../js/ecology.js"></script>
+<script src="../js/world.js"></script><script src="../js/light.js"></script><script src="../js/shapes.js"></script>
+<script src="../js/mesher.js"></script>
+<script src="../js/models.js"></script><script src="../js/renderer.js"></script>
+<script>
+// NF-26: section-level culling. Two questions, and they have different answers.
+//
+//   1. Does it change anything you can see? It must not, on any world. Each scene
+//      is drawn twice, culling on and off, and the two framebuffers are compared
+//      byte for byte.
+//   2. Does it skip enough to matter? That depends on the world, and the honest
+//      answer is measured here on two of them: a real generated one, and a solid
+//      rock arena where the rule can do everything it is capable of.
+//
+// The caves are carved, not found: the generator's pockets are a couple of cells
+// wide, and a gate that depends on stumbling into one fails the next seed.
+MC.textures.build();
+const q = new URLSearchParams(location.search);
+const R = 8;
+const day = { sky: [0.53, 0.72, 0.92], light: [1, 0.98, 0.94], fogNear: 40, fogFar: 118 };
+
+// A scene is a World, the draw list the renderer sees, and one camera in it.
+// Each scene gets its own draw list of fresh chunk records. Mesh buffers belong to
+// the GL context that made them, so two renderers must not share records: the
+// second one would draw the first one's (deleted-in-its-context) buffers and the
+// driver answers with "glDrawElements: Insufficient buffer size".
+function scene(world, cam) {
+  const list = { active: world.active.map(c => ({ cx: c.cx, cz: c.cz, sections: null })) };
+  const cv = document.getElementById(cam.id);
+  const r = new MC.Renderer(cv);
+  r.tex = MC.textures.glTexture(r.gl);
+  for (const c of list.active) r.upload(c, MC.mesh.build(world, c.cx, c.cz));
+  const proj = MC.mat.perspective(1.15, cv.width / cv.height, 0.06, 300);
+  const view = MC.mat.mul(MC.mat.mul(MC.mat.rotX(-cam.pitch), MC.mat.rotY(-cam.yaw)),
+                          MC.mat.translate(-cam.x, -cam.y, -cam.z));
+  return { list: list, r: r, proj: proj, view: view, cam: cam };
+}
+
+// One frame, and the counts for that frame only: the renderer's stats are lifetime
+// totals (perf.html reads them that way), so the gate differences them.
+function frame(v, cull) {
+  const r = v.r, st = r.stats;
+  const d0 = st.draws, s0 = st.sectionsSeen, c0 = st.sectionsCulled;
+  const o0 = st.sectionsOut, e0 = st.sectionsEmpty;
+  r.cullSections = cull;
+  r.render(v.list, { proj: v.proj, view: v.view, pos: [v.cam.x, v.cam.y, v.cam.z] }, day, null);
+  const gl = r.gl, bw = gl.drawingBufferWidth, bh = gl.drawingBufferHeight;
+  const buf = new Uint8Array(bw * bh * 4);
+  gl.readPixels(0, 0, bw, bh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+  let lum = 0, n = 0;
+  for (let i = 0; i < buf.length; i += 4 * 7) {
+    lum += 0.2126 * buf[i] + 0.7152 * buf[i + 1] + 0.0722 * buf[i + 2]; n++;
+  }
+  return { draws: st.draws - d0, seen: st.sectionsSeen - s0, culled: st.sectionsCulled - c0,
+           out: st.sectionsOut - o0, empty: st.sectionsEmpty - e0,
+           buf: buf, lum: lum / Math.max(1, n) };
+}
+
+function same(a, b) {
+  if (a.buf.length !== b.buf.length) return "different frame sizes";
+  for (let i = 0; i < a.buf.length; i++) if (a.buf[i] !== b.buf[i])
+    return "first difference at byte " + i + ": " + a.buf[i] + " vs " + b.buf[i];
+  return null;
+}
+function tally(t) {
+  return "draws " + t.draws + " | sections: drawn " + (t.seen - t.out - t.culled) +
+         ", out of frustum " + t.out + ", occluded " + t.culled + ", empty " + t.empty +
+         " | luma " + t.lum.toFixed(1);
+}
+
+// ---- scene 1: a chamber dug into a real generated world ----
+const w = new MC.World(Number(q.get("seed")) || 4242);
+const s = w.spawn();
+const SX = Math.round(s.x), SZ = Math.round(s.z), ccx = SX >> 4, ccz = SZ >> 4;
+// Load the disc first: setRaw on an unloaded chunk does nothing, so a cave carved
+// before its chunks exist is a cave that was never dug.
+for (let dz = -R; dz <= R; dz++)
+  for (let dx = -R; dx <= R; dx++) if (dx * dx + dz * dz <= R * R) w.ensure(ccx + dx, ccz + dz);
+let TOP = 0;
+for (let z = -10; z <= 10; z++) for (let x = -10; x <= 10; x++) TOP = Math.max(TOP, w.topAt(SX + x, SZ + z));
+const CY = TOP - 7;                       // the chamber's floor
+for (let x = SX - 10; x <= SX + 10; x++)
+  for (let z = SZ - 10; z <= SZ + 10; z++)
+    for (let y = CY; y <= CY + 6; y++) w.setRaw(x, y, z, 0);
+// A shaft to the sky, so the chamber has daylight: a pitch-black cave would pass
+// the pixel comparison by being black both ways.
+for (let y = CY; y <= TOP + 1; y++) w.setRaw(SX, y, SZ, 0);
+
+const cave = scene(w, { id: "a", x: SX + 0.5, y: CY + 1.6, z: SZ + 0.5, pitch: -0.05, yaw: 0.6 });
+const surf = scene(w, { id: "b", x: SX + 0.5, y: TOP + 1.6, z: SZ + 0.5, pitch: -0.12, yaw: 0.6 });
+
+// ---- scene 2: the same chamber, but dug into solid rock ----
+// The generator fills its rock with pockets of air, and that is the whole story
+// about occlusion culling here (see the numbers below). This arena is what the
+// rule was designed for: rock with nothing in it but the chamber.
+const w2 = new MC.World(7, false);
+const A = 8;                               // 17x17 chunks: bigger than the view, so
+// the rule is not measured against its own edge case (a section next to ungenerated
+// void stays drawn on purpose, and a 9x9 arena is mostly that)
+for (let cz = -A; cz <= A; cz++) for (let cx = -A; cx <= A; cx++) w2.fillChunk(cx, cz, MC.BY_NAME.Stone);
+for (let x = -10; x <= 10; x++)
+  for (let z = -10; z <= 10; z++)
+    for (let y = 24; y <= 30; y++) w2.setRaw(x, y, z, 0);
+for (let y = 31; y < MC.DIMS.H; y++) w2.setRaw(0, y, 0, 0);   // the shaft up to the sky
+
+const pit = scene(w2, { id: "c", x: 0.5, y: 25.6, z: 0.5, pitch: -0.05, yaw: 0.6 });
+
+const caveOn = frame(cave, true), caveOff = frame(cave, false);
+const topOn = frame(surf, true), topOff = frame(surf, false);
+const pitOn = frame(pit, true), pitOff = frame(pit, false);
+
+H.log("generated cave, culling off:", tally(caveOff));
+H.log("generated cave, culling on: ", tally(caveOn));
+H.log("generated surface, off:     ", tally(topOff));
+H.log("generated surface, on:      ", tally(topOn));
+H.log("solid rock, culling off:    ", tally(pitOff));
+H.log("solid rock, culling on:     ", tally(pitOn));
+
+// How connected is the air in a generated world? This is why the occlusion rule
+// does almost nothing there: it can only hide a section when no air at all lines
+// up with it across a face, and generated rock is one connected body of air.
+{
+  let faces = 0, open = 0, solid = 0, all = 0;
+  for (const c of w.active) {
+    const st = MC.mesh.build(w, c.cx, c.cz).stats;
+    for (const x of st) {
+      all++;
+      if (x.opaque === 4096) solid++;
+      for (let f = 0; f < 6; f++) { faces++; if (x.airFace & (1 << f)) open++; }
+    }
+  }
+  H.log("generated world:", w.active.length, "chunks,", all, "sections;",
+        open + " of " + faces + " section faces carry air,", solid, "sections are solid all through");
+}
+
+H.check("the cave frame is not black (the shaft lets in daylight)", caveOn.lum > 8,
+  "mean luma " + caveOn.lum.toFixed(1) + " in a carved chamber at noon");
+H.check("culling changes no pixel in a generated cave", same(caveOn, caveOff) === null,
+  same(caveOn, caveOff) || "both frames " + caveOn.buf.length + " bytes, identical");
+H.check("culling changes no pixel above ground", same(topOn, topOff) === null,
+  same(topOn, topOff) || "both frames " + topOn.buf.length + " bytes, identical");
+H.check("culling changes no pixel in solid rock", same(pitOn, pitOff) === null,
+  same(pitOn, pitOff) || "both frames " + pitOn.buf.length + " bytes, identical");
+H.check("the surface still draws a real frame", topOn.lum > 20 && topOn.draws > 100,
+  "mean luma " + topOn.lum.toFixed(1) + ", " + topOn.draws + " draws at r" + R);
+// The camera's own section is the one exception to the rule, so standing in a
+// sealed chamber must still draw the walls around you.
+H.check("the section the camera is inside is never culled", pitOn.draws > 0 && pitOn.lum > 8,
+  pitOn.draws + " draws from inside the chamber, mean luma " + pitOn.lum.toFixed(1));
+H.check("sections with nothing in them are never drawn", caveOn.empty > 0,
+  caveOn.empty + " empty sections skipped in the cave view, " + caveOn.seen + " had geometry");
+H.check("sections outside the view frustum are not drawn", caveOn.out > 0,
+  caveOn.out + " of " + caveOn.seen + " sections fell outside the frustum in the cave view");
+H.check("rock with no air in it is occluded away", pitOn.culled > 0,
+  pitOn.culled + " of " + pitOn.seen + " sections hidden behind solid rock");
+H.check("in rock the rule can hide at least half the sections",
+  pitOn.draws <= pitOff.draws * 0.5,
+  pitOn.draws + " draws with culling vs " + pitOff.draws + " without (" +
+  (100 * (1 - pitOn.draws / Math.max(1, pitOff.draws))).toFixed(0) + "% fewer)");
+H.check("a generated cave draws no more than it used to", caveOn.draws <= caveOff.draws,
+  caveOn.draws + " draws with culling vs " + caveOff.draws + " without");
+
+H.log("chunks loaded", w.active.length, "| visible chunks per frame", cave.r.visible,
+      "| seed", w.seed);
+H.done();
+</script></body></html>

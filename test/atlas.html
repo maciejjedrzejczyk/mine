@@ -1,0 +1,14 @@
+<!DOCTYPE html><html><body style="margin:0;background:#222">
+<canvas id="a" width="512" height="512" style="image-rendering:pixelated"></canvas>
+<script src="../js/util.js"></script><script src="../js/blocks.js"></script><script src="../js/textures.js"></script>
+<script>
+const c = MC.textures.build();
+const x = document.getElementById("a").getContext("2d");
+x.imageSmoothingEnabled = false;
+x.drawImage(c, 0, 0, 64, 64, 0, 0, 512, 512);
+x.strokeStyle = "#f00"; x.lineWidth = 2;
+for (let i = 1; i < 4; i++) { x.beginPath(); x.moveTo(i * 128, 0); x.lineTo(i * 128, 512); x.stroke(); x.beginPath(); x.moveTo(0, i * 128); x.lineTo(512, i * 128); x.stroke(); }
+x.fillStyle = "#ff0"; x.font = "20px monospace";
+let i = 0;
+for (let ty = 0; ty < 4; ty++) for (let tx = 0; tx < 4; tx++) x.fillText(String(i++), tx * 128 + 6, ty * 128 + 24);
+</script></body></html>

@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>slot storage harness</title></head>
+<body>
+<h2>world slots: IndexedDB path + the parked-database guard</h2>
+<pre id="o">booting</pre>
+
+<!-- A stand-in IndexedDB, so the *production* slot path (idbOpen/idbRun) is the
+     thing under test: headless Chrome here never settles a real open() request,
+     which is exactly the second half of this harness. -->
+<script>
+window.FakeIDB = (function () {
+  const dbs = {};
+  let parked = false;              // when true, requests never settle (no error either)
+  function Store() { this.m = new Map(); }
+  function DB(name, version) { this.name = name; this.version = version; }
+  Object.defineProperty(DB.prototype, "objectStoreNames", {
+    get() { const s = dbs[this.name]; return { contains: n => n in s }; }
+  });
+  DB.prototype.createObjectStore = function (n) { dbs[this.name][n] = new Store(); return this; };
+  DB.prototype.close = function () {};
+  DB.prototype.transaction = function (names) {
+    const db = this;
+    names.forEach(n => { if (!(n in dbs[db.name])) throw new Error("no such store " + n); });
+    const tx = {
+      oncomplete: null, onerror: null, onabort: null,
+      objectStore(n) {
+        const s = dbs[db.name][n];
+        function req(fn) {
+          const r = { result: undefined, onsuccess: null, onerror: null };
+          if (parked) return r;                  // the request is simply never answered
+          Promise.resolve().then(() => {
+            try { r.result = fn(); if (r.onsuccess) r.onsuccess({ target: r }); }
+            catch (e) { r.error = e; if (r.onerror) r.onerror({ target: r }); }
+          });
+          return r;
+        }
+        const copy = v => JSON.parse(JSON.stringify(v));
+        return {
+          put: (v, k) => req(() => { s.m.set(k, copy(v)); return k; }),
+          get: k => req(() => s.m.has(k) ? copy(s.m.get(k)) : undefined),
+          getAll: () => req(() => Array.from(s.m.values()).map(copy)),
+          delete: k => req(() => { s.m.delete(k); })
+        };
+      }
+    };
+    // a request always settles before its transaction completes
+    if (!parked) Promise.resolve().then(() => Promise.resolve().then(() => {
+      if (tx.oncomplete) tx.oncomplete({ target: tx });
+    }));
+    return tx;
+  };
+  return {
+    // window.indexedDB is a getter-only accessor: assigning to it does nothing,
+    // so the stand-in has to replace the getter.
+    install() {
+      const api = {
+        open(name, version) {
+          const req = { result: null, onsuccess: null, onerror: null, onupgradeneeded: null, version: version };
+          Promise.resolve().then(() => {
+            const isNew = !(name in dbs);
+            if (isNew) dbs[name] = {};
+            dbs[name]._v = version;
+            req.result = new DB(name, version);
+            if (isNew && req.onupgradeneeded) req.onupgradeneeded({ target: req });
+            if (req.onsuccess) req.onsuccess({ target: req });
+          });
+          return req;
+        }
+      };
+      Object.defineProperty(window, "indexedDB", { configurable: true, get: () => api, set() {} });
+    },
+    // a database that answers *nothing*: no onsuccess, no onerror, no timeout.
+    // The already-open connection stays open (that is what a real parked request
+    // looks like too), so it is the requests that stop answering.
+    park() { parked = true; },
+    records(name) {
+      return new Promise(res => {
+        const req = window.indexedDB.open(name, 2);
+        req.onsuccess = e => {
+          const tx = e.target.result.transaction(["slots"], "readonly");
+          const rq = tx.objectStore("slots").getAll();
+          Promise.resolve().then(() => Promise.resolve().then(() => res(rq.result || [])));
+        };
+      });
+    }
+  };
+})();
+FakeIDB.install();
+</script>
+
+<script src="harness.js"></script>
+<script src="../js/util.js"></script>
+<script src="../js/blocks.js"></script>
+<script src="../js/noise.js"></script>
+<script src="../js/gen-core.js"></script><script src="../js/clock.js"></script>
+  <script src="../js/weather.js"></script><script src="../js/ecology.js"></script>
+<script src="../js/world.js"></script><script src="../js/light.js"></script><script src="../js/map.js"></script>
+  <script src="../js/flow.js"></script>
+  <script src="../js/shapes.js"></script>
+
+<script>
+(function () {
+  // T-01 / F-10: the verdict plumbing lives in harness.js, shared by every browser
+  // harness, so a FAIL changes the exit code instead of only printing a word.
+  const out = H.out;
+  const el = document.getElementById("o");
+  function flush() { el.textContent = out.join("\n"); }
+  function line() { H.log.apply(null, arguments); }
+  function chk(label, ok, bad) { H.check(String(label).replace(/:$/, ""), !!ok, ok ? undefined : (bad || "failed")); }
+  window.addEventListener("unhandledrejection", e => {
+    line("REJECT: " + (e.reason && (e.reason.stack || e.reason)));
+  });
+
+  const B = MC.BY_NAME;
+  const t0 = Date.now();
+  let parkedAt = 0;
+
+  MC.getSlots().then(() => {
+    line("backend:", MC.slotBackend());
+    chk("the production IndexedDB path is under test:", MC.slotBackend() === "indexedDB");
+
+    // ---- lifecycle on IndexedDB ----
+    return MC.createWorldSlot("Alpha", 111111).then(r => {
+      chk("create Alpha:", r && r.ok, JSON.stringify(r));
+      const w = new MC.World(111111, false);
+      w.ensure(0, 0);
+      const y = w.colHeight(3, 3);
+      w.set(3, y + 1, 3, B.Brick);
+      w.set(4, y + 1, 4, B.Glass);
+      return MC.saveWorldSlot("Alpha", w);
+    }).then(ok => {
+      chk("save Alpha (2 edits):", !!ok);
+      return MC.loadWorldSlot("Alpha");
+    }).then(w => {
+      w.ensure(0, 0);
+      line("round-trip:", w.get(3, w.colHeight(3, 3) + 1, 3) === B.Brick ? "brick ok" : "FAIL",
+                              w.get(4, w.colHeight(3, 3) + 1, 4) === B.Glass ? "glass ok" : "FAIL",
+           "| edits:", w.editCount);
+      return MC.createWorldSlot("Beta", 222222);
+    }).then(() => MC.getSlotNames()).then(names => {
+      chk("two slots listed:", JSON.stringify(names) === '["Alpha","Beta"]', JSON.stringify(names));
+      return MC.deleteWorldSlot("Beta");
+    }).then(() => MC.getSlotNames()).then(names => {
+      chk("delete Beta:", names.length === 1, JSON.stringify(names));
+      MC.setCurrentSlot("Alpha");
+      chk("open-slot pointer:", MC.getCurrentSlot() === "Alpha");
+    }).then(() => MC.loadWorldSlot("Alpha")).then(w => {
+      line("Alpha metadata:", JSON.stringify(w.meta), "| created reads", MC.formatWhen(w.meta.created));
+      chk("the record carries a birthday and an edit count:",
+          w.meta.created > 0 && w.meta.name === "Alpha" && w.meta.editCount === 2, JSON.stringify(w.meta));
+      return MC.renameWorldSlot("Alpha", "Alpha Major");
+    }).then(r => {
+      chk("rename on IndexedDB:", r.ok && r.renamed && r.name === "Alpha Major", JSON.stringify(r));
+      chk("the open-slot pointer moved with it:", MC.getCurrentSlot() === "Alpha Major", MC.getCurrentSlot());
+      return MC.getSlots();
+    }).then(list => {
+      chk("renamed, not duplicated:", list.length === 1 && list[0].name === "Alpha Major", JSON.stringify(list));
+      return MC.loadWorldSlot("Alpha Major");
+    }).then(w => {
+      w.ensure(0, 0);
+      const y = w.colHeight(3, 3);
+      chk("rename kept the build and the seed:",
+          w.get(3, y + 1, 3) === B.Brick && w.seed === 111111 && w.meta.created > 0);
+      return MC.renameWorldSlot("Alpha Major", "Alpha Major");
+    }).then(r => {
+      chk("renaming to the name it already has is a no-op:", r.ok && r.renamed === false, JSON.stringify(r));
+      return MC.renameWorldSlot("Alpha Major", "   ");
+    }).then(r => {
+      chk("an empty name is refused:", r.ok === false && r.reason === "bad name", JSON.stringify(r));
+      return MC.getSlots();
+    }).then(list => {
+      chk("and the world is still there after the refusals:",
+          list.length === 1 && list[0].name === "Alpha Major", JSON.stringify(list));
+    });
+  }).then(() => {
+    // ---- R3: the cap ----
+    return MC.createWorldSlot("W2", 1).then(() => MC.createWorldSlot("W3", 2))
+           .then(() => MC.createWorldSlot("W4", 3)).then(() => MC.createWorldSlot("W5", 4))
+           .then(() => MC.createWorldSlot("W6", 5)).then(r => MC.getSlots().then(list => {
+      chk("cap " + MC.SLOT_MAX + " enforced:", list.length === MC.SLOT_MAX, "got " + list.length);
+      chk("a 6th world is refused, never silently evicting one:", r.ok === false && r.reason === "full",
+          JSON.stringify(r));
+    }));
+  }).then(() => FakeIDB.records("mine-db")).then(rows => {
+    line("records in the object store:", rows.length, "| bytes:", JSON.stringify(rows).length);
+    line("sample record:", JSON.stringify(rows[0]).slice(0, 78));
+    line("metadata costs:", JSON.stringify({ name: rows[0].name, created: rows[0].created }).length + "B",
+         "of", JSON.stringify(rows[0]).length + "B for the record");
+    chk("every record carries created:", rows.every(r => r.created > 0));
+    chk("the data really went to IndexedDB:", rows.length === MC.SLOT_MAX);
+
+    // ---- the guard: a database that answers nothing must not wedge the game ----
+    FakeIDB.park();
+    MC.setSlotBackend(null);
+    parkedAt = Date.now();
+    return MC.getSlots();
+  }).then(list => {
+    const ms = Date.now() - parkedAt;
+    line("with the database parked, a read answered in", ms + "ms", ms < 6000 ? "ok" : "FAIL");
+    chk("and it fell back to localStorage:", MC.slotBackend() === "localStorage");
+    return MC.getSlots();
+  }).then(list => {
+    // The five worlds were written to IndexedDB a moment ago. Dropping to the
+    // fallback must not blank the menu: the session replays what it wrote there
+    // into the store it is about to read.
+    chk("the worlds written to IndexedDB survive the drop to the fallback:",
+        list.length === MC.SLOT_MAX, JSON.stringify(list.map(s => s.name)) + " (expect " + MC.SLOT_MAX + ")");
+    // All five seats are now taken by the carried-over worlds, so make room before
+    // testing that a write on the dead database still lands.
+    return MC.deleteWorldSlot(list[0].name).then(() => MC.createWorldSlot("Gamma", 3));
+  }).then(r => {
+    line("a write on the parked database:", r.ok ? "ok (fallback)" : "FAIL " + JSON.stringify(r));
+    return MC.getSlots();
+  }).then(list => {
+    const ms = Date.now() - t0;
+    chk("the cooldown keeps later calls off the dead database (no second wait):",
+        list.some(s => s.name === "Gamma"));
+    line("total harness time:", ms + "ms");
+    return MC.getSlots();
+  }).then(() => {
+    // A record written by a pre-metadata browser (the Stage 2 shape): no created
+    // field. Loading it must not invent a birthday, just report "unknown".
+    localStorage.setItem("mine.slots.v1", JSON.stringify({
+      Old: { name: "Old", seed: 4242, edits: { "0,0": [[3, 9]] } }
+    }));
+    return MC.loadWorldSlot("Old");
+  }).then(w => {
+    line("a pre-metadata record:", w.meta.name, "| created", MC.formatWhen(w.meta.created),
+         "|", w.meta.editCount, "edits");
+    chk("a missing created field is not an error:",
+        w.meta.created === 0 && MC.formatWhen(w.meta.created) === "unknown" && w.meta.editCount === 1);
+    return MC.getSlots();
+  }).then(list => {
+    list.forEach(s => MC.deleteWorldSlot(s.name));
+    MC.setCurrentSlot(null);
+    localStorage.removeItem("mine.slots.v1");
+    return MC.getSlots();
+  }).then(list => {
+    chk("cleanup", list.length === 0, "left " + list.length);
+    return exportGate();
+  })
+  .then(() => waypointGate())
+  .then(() => H.done())
+  .catch(e => {
+    H.check("the slot harness ran to the end without throwing", false, (e && (e.stack || e)) || String(e));
+    H.done();
+  });
+
+  // ---- NF-16: waypoints ride the slot record ----
+  //
+  // A mark is a fact about the world, so it saves with the world and comes back
+  // on reload. What is worth asserting is the boundary: what a record may hold,
+  // what gets dropped, and what a world that never marked anything costs.
+  function waypointGate() {
+    const w = new MC.World(4242, false);
+    const a = w.addWaypoint("base camp", 12.4, 31.6, -8.2);
+    const b = w.addWaypoint("the   lake\n", -40, 22, 60);
+    // Floored, not rounded: a mark names the cell the coordinates fall in, so
+    // 12.4,-8.2 is cell 12,-9 and not the diagonal neighbour 13,-8.
+    chk("a waypoint keeps what it was given, floored to a cell:",
+        a && a.name === "base camp" && a.x === 12 && a.y === 31 && a.z === -9, JSON.stringify(a));
+    chk("and its name is cleaned on the way in, not on the way out:",
+        b && b.name === "the lake", JSON.stringify(b));
+    for (let i = 2; i < MC.WAYPOINT_MAX + 4; i++) w.addWaypoint("wp " + i, i, 5, i);
+    chk("the list is capped:", w.waypoints().length === MC.WAYPOINT_MAX,
+        w.waypoints().length + " stored of " + MC.WAYPOINT_MAX);
+    chk("and an add past the cap says so instead of dropping silently:",
+        w.addWaypoint("one too many", 1, 1, 1) === null);
+    w.renameWaypoint(0, "home");
+    w.removeWaypoint(1);
+    // The other two optional record fields ride along for this gate too, because
+    // the export whitelist dropped all three until NF-16 noticed.
+    w.meta.palette = [1, 2, 3];
+    w.clock.day = 9; w.clock.time = 0.5;
+    const before = JSON.stringify(w.waypoints());
+    const kept = w.waypoints().length;      // the cap, minus the one deleted
+    return MC.saveWorldSlot("Marks", w).then(() => MC.loadWorldSlot("Marks")).then(r => {
+      chk("marks round-trip through the slot record, renames and deletes included:",
+          JSON.stringify(r.waypoints()) === before,
+          "saved " + before.slice(0, 80) + "... | loaded " + JSON.stringify(r.waypoints()).slice(0, 80) + "...");
+      chk("a reloaded world keeps its bar and its clock:",
+          JSON.stringify(r.meta.palette) === "[1,2,3]" && r.clock.day === 9 &&
+          Math.abs(r.clock.time - 0.5) < 1e-9,
+          "palette " + JSON.stringify(r.meta.palette) + " | clock " + JSON.stringify(r.clock));
+      chk("and they come back as plain data, not as live objects:",
+          r.waypoints().every(v => Number.isInteger(v.x) && Number.isInteger(v.y) &&
+                                  Number.isInteger(v.z) && typeof v.name === "string"),
+          JSON.stringify(r.waypoints()[0]));
+      return MC.exportWorldSlot("Marks");
+    }).then(exp => {
+      const rec = JSON.parse(exp.json);
+      chk("an export carries them verbatim:",
+          Array.isArray(rec.waypoints) && rec.waypoints.length === kept,
+          "waypoints in the export: " + (rec.waypoints || []).length + " (expect " + kept + ")");
+      chk("and it carries the block bar and the clock with them:",
+          Array.isArray(rec.palette) && rec.palette.length === 3 &&
+          rec.clock && rec.clock.day === 9 && Math.abs(rec.clock.time - 0.5) < 1e-9,
+          "palette " + JSON.stringify(rec.palette) + " | clock " + JSON.stringify(rec.clock));
+      // A hand-edited file, which is what an export invites. Anything that is not
+      // a whole-number position is dropped rather than half-trusted.
+      rec.waypoints = [null, { name: 5, x: "12", y: 3 }, { name: "good", x: 4, y: 6, z: -8 },
+                       { x: NaN, y: 0, z: 0 }, "mark"];
+      rec.name = "Marks edited";
+      return MC.importWorldSlot(JSON.stringify(rec));
+    }).then(r => {
+      chk("an import keeps the marks it can read and drops the rest:",
+          r.ok === true, JSON.stringify(r));
+      return MC.loadWorldSlot(r.name);
+    }).then(r2 => {
+      const kept = r2.waypoints();
+      chk("and what it keeps is exactly the one well-formed mark:",
+          kept.length === 1 && kept[0].name === "good" && kept[0].x === 4 && kept[0].z === -8,
+          JSON.stringify(kept));
+      // A world that never marked anything must not pay for the field.
+      const bare = new MC.World(4243, false);
+      return MC.saveWorldSlot("Bare", bare).then(() => MC.exportWorldSlot("Bare"));
+    }).then(exp => {
+      const rec = JSON.parse(exp.json);
+      chk("a world with no marks saves no waypoint field at all:",
+          rec.waypoints === undefined, Object.keys(rec).join(","));
+      // A re-roll replaces the terrain, so the pins are meaningless.
+      const rolled = new MC.World(999, false);
+      rolled.carryMeta(w.meta);
+      chk("a re-rolled world does not carry the old marks:",
+          rolled.waypoints().length === 0, rolled.waypoints().length + " carried over");
+      chk("but it keeps its name, its birthday and its bar:",
+          rolled.meta.name === w.meta.name && rolled.meta.created === w.meta.created,
+          rolled.meta.name + " | created " + rolled.meta.created);
+      return MC.getSlots();
+    }).then(list => {
+      list.forEach(s => MC.deleteWorldSlot(s.name));
+      MC.setCurrentSlot(null);
+      localStorage.removeItem("mine.slots.v1");
+      return MC.getSlots();
+    }).then(list => {
+      chk("waypoint cleanup", list.length === 0, "left " + list.length);
+      return null;
+    });
+  }
+
+  // ---- NF-04: export a world to text, import text back to a slot ----
+  //
+  // parseWorldFile is pure, so every shape of wrong can be fed to it here without a
+  // database in the way; importWorldSlot is where the slot rules (cleaned name, no
+  // overwrite, the cap) have to hold. The toast those refusals produce lives in
+  // js/game.js and is gated in test/play.html.
+  function exportGate() {
+    // li = lx + CS*(lz + CS*ly), so 3121 is cell (1, 12, 3) of chunk (0,0). The id
+    // 0 edit is deliberate: clearing a cell back to terrain is an edit, and an
+    // import that dropped it would quietly rebuild a block the player removed.
+    const rec = { name: "Exported", seed: 777, created: 1234,
+                  edits: { "0,0": [[0, 9], [3121, 3]], "2,-1": [[5, 0]] } };
+    const json = JSON.stringify(rec);
+    let names0 = null;
+
+    return MC.importWorldSlot(json).then(r => {
+      chk("import writes the file as a new slot:", r.ok && r.name === "Exported" && r.edits === 3,
+          JSON.stringify(r));
+      return MC.loadWorldSlot("Exported");
+    }).then(w => {
+      chk("the imported world carries the file's seed and edits:",
+          w && w.seed === 777 && w.editCount === 3, w ? w.editCount + " edits, seed " + w.seed : "no world");
+      return MC.exportWorldSlot("Exported");
+    }).then(x => {
+      chk("export gives the record back as text:",
+          x.ok && x.edits === 3 && JSON.parse(x.json).seed === 777, JSON.stringify(x).slice(0, 140));
+      chk("export carries no bookkeeping about this browser's copy:",
+          JSON.parse(x.json).saved === undefined && JSON.parse(x.json).bytes === undefined, x.json.slice(0, 140));
+      return MC.deleteWorldSlot("Exported").then(() => x);
+    }).then(x => MC.importWorldSlot(x.json)).then(r => {
+      chk("export, delete, import puts the world back:", r.ok && r.seed === 777, JSON.stringify(r));
+      return MC.loadWorldSlot("Exported");
+    }).then(w => {
+      chk("with its seed and its three edits:", w && w.seed === 777 && w.editCount === 3,
+          w ? w.editCount + " edits" : "no world");
+      return MC.importWorldSlot(json);            // the same file, a second time
+    }).then(r => {
+      chk("importing the same file twice makes a second world, never an overwrite:",
+          r.ok && r.name === "Exported 2" && r.renamed === true, JSON.stringify(r));
+      return MC.getSlots();
+    }).then(list => {
+      chk("both imports are listed:", list.length === 2 && list.some(s => s.name === "Exported") &&
+          list.some(s => s.name === "Exported 2"), JSON.stringify(list.map(s => s.name)));
+      names0 = list.map(s => s.name).sort();
+      const bad = [
+        ["text that is not JSON", "{ not json", "not JSON"],
+        ["a bare string", '"hello"', "not a world"],
+        ["a world with no seed", JSON.stringify({ edits: {} }), "no seed"],
+        ["edits that is null", JSON.stringify({ seed: 1, edits: null }), "no edits"],
+        ["edits that is a list", JSON.stringify({ seed: 1, edits: [[1, 2]] }), "no edits"],
+        ["a chunk key that is not cx,cz", JSON.stringify({ seed: 1, edits: { nope: [[0, 1]] } }), "bad chunk key"],
+        ["a chunk bucket that is not a list", JSON.stringify({ seed: 1, edits: { "0,0": 7 } }), "bad chunk"],
+        ["an edit that is not a pair", JSON.stringify({ seed: 1, edits: { "0,0": [[7]] } }), "bad edit"],
+        ["an edit index past the end of a chunk", JSON.stringify({ seed: 1, edits: { "0,0": [[1e6, 1]] } }), "edit outside the world"],
+        ["a block id with no block behind it", JSON.stringify({ seed: 1, edits: { "0,0": [[0, 999]] } }), "unknown block"]
+      ];
+      return bad.reduce((p, b) => p.then(() => MC.importWorldSlot(b[1]).then(r => {
+        chk("refuses " + b[0] + ":", r.ok === false && r.reason === b[2],
+            JSON.stringify(r) + " (expect reason " + b[2] + ")");
+      })), Promise.resolve());
+    }).then(() => MC.importWorldSlot("x".repeat(MC.EXPORT_MAX + 1))).then(r => {
+      chk("refuses a file over the " + Math.round(MC.EXPORT_MAX / 1048576) + " MB cap:",
+          r.ok === false && r.reason === "too big", JSON.stringify(r));
+      return MC.getSlots();
+    }).then(list => {
+      chk("and not one of those refusals wrote a slot:",
+          JSON.stringify(list.map(s => s.name).sort()) === JSON.stringify(names0),
+          JSON.stringify(list.map(s => s.name)) + " (expect " + JSON.stringify(names0) + ")");
+      // fill to the cap, then try to import one more
+      let p = Promise.resolve();
+      for (let i = 0; i < MC.SLOT_MAX - 2; i++)
+        p = p.then(() => MC.importWorldSlot(JSON.stringify({ name: "Fill " + i, seed: 900 + i, edits: {} })));
+      return p.then(() => MC.importWorldSlot(JSON.stringify({ name: "One too many", seed: 5, edits: {} })));
+    }).then(r => {
+      chk("an import into a full picker is refused, not squeezed in:",
+          r.ok === false && r.reason === "full", JSON.stringify(r));
+      return MC.getSlots();
+    }).then(list => {
+      chk("and the full picker is untouched by the refusal:",
+          list.length === MC.SLOT_MAX && !list.some(s => s.name === "One too many"),
+          JSON.stringify(list.map(s => s.name)));
+      list.forEach(s => MC.deleteWorldSlot(s.name));
+      return MC.getSlots();
+    }).then(list => {
+      chk("export/import cleanup:", list.length === 0, "left " + list.length);
+      return null;
+    });
+  }
+})();
+</script>
+</body>
+</html>

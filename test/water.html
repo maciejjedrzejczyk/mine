@@ -1,0 +1,127 @@
+<!DOCTYPE html><html><body style="margin:0;background:#111;font:12px/1.4 ui-monospace,Menlo,monospace;color:#cfd6e4">
+<canvas id="a" width="900" height="520"></canvas>
+<pre id="o" style="white-space:pre-wrap;margin:6px 0"></pre>
+<script src="harness.js"></script>
+<script src="../js/util.js"></script>
+<script src="../js/blocks.js"></script>
+<script src="../js/audio.js"></script>
+<script src="../js/textures.js"></script>
+<script src="../js/noise.js"></script>
+<script src="../js/gen-core.js"></script><script src="../js/clock.js"></script>
+  <script src="../js/weather.js"></script><script src="../js/ecology.js"></script>
+<script src="../js/world.js"></script><script src="../js/light.js"></script>
+  <script src="../js/flow.js"></script>
+  <script src="../js/shapes.js"></script>
+<script src="../js/mesher.js"></script>
+<script src="../js/models.js"></script><script src="../js/renderer.js"></script>
+<script>
+// T-20 / F-18: the water surface seen from underneath. The camera sits two blocks
+// under a lake and looks up. With back-face culling and a single quad the surface
+// is not drawn at all and you see the sky through it; the mesher now emits a
+// second, reversed quad, so the surface is there.
+MC.textures.build();
+const q = new URLSearchParams(location.search);
+const w = new MC.World(Number(q.get("seed")) || 4242);
+const R = 6;
+const WATER = MC.BY_NAME.Water;
+
+// the deepest water in the map: a column with at least 4 blocks of water gives the
+// camera room to sit under the surface without clipping into the floor
+let best = { x: 0, z: 0, depth: 0 };
+for (let x = -60; x <= 60; x += 1) for (let z = -60; z <= 60; z += 1) {
+  let top = -1, floor = -1;
+  for (let y = w.sea + 2; y >= 0; y--) {
+    const id = w.get(x, y, z);
+    if (id === WATER) { if (top < 0) top = y; floor = y; }
+    else if (top >= 0) break;
+  }
+  const depth = top >= 0 ? top - floor + 1 : 0;
+  if (depth > best.depth) best = { x, z, depth, top };
+}
+H.log("deepest water found at", best.x + "," + best.z, "surface y", best.top, "depth", best.depth);
+
+const cx = best.x + 0.5, cz = best.z + 0.5;
+const cy = best.top - 1.6;                       // eyes 1.6 under the surface
+const yaw = 0, pitch = 0.55;                     // looking up, but not straight up
+const sun = 1;
+const fp = MC.fogFor(R, sun, 1, true);
+// the same underwater fog and light game.js uses, but a loud sky colour: the fog
+// and the sky are the same colour underwater by design (T-08), which would make
+// "bare sky" and "fogged water surface" indistinguishable in the pixels. Making
+// the sky red separates them without changing anything the mesher does.
+const env = { sky: [1.0, 0.08, 0.08], light: [0.55, 0.72, 0.86],
+              fogNear: fp.fogNear, fogFar: fp.fogFar, fogSky: [0.10, 0.24, 0.38] };
+
+const cv = document.getElementById("a");
+const r = new MC.Renderer(cv);
+r.tex = MC.textures.glTexture(r.gl);
+const world = { active: w.active.map(c => ({ cx: c.cx, cz: c.cz, meshes: { op: null, wa: null, gl: null } })) };
+let waterIdx = 0;
+for (const c of world.active) { const m = MC.mesh.build(w, c.cx, c.cz); if (m.wa) waterIdx += m.wa.i.length; r.upload(c, m); }
+H.log("water indices uploaded:", waterIdx);
+
+const proj = MC.mat.perspective(1.15, cv.width / cv.height, 0.06, fp.farPlane);
+const vw = MC.mat.mul(MC.mat.mul(MC.mat.rotX(-pitch), MC.mat.rotY(-yaw)), MC.mat.translate(-cx, -cy, -cz));
+const cam = { proj, view: vw, pos: [cx, cy, cz] };
+
+function grab() {
+  const gl = r.gl, bw = gl.drawingBufferWidth, bh = gl.drawingBufferHeight;
+  const buf = new Uint8Array(bw * bh * 4);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.readPixels(0, 0, bw, bh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+  return { buf, bw, bh };
+}
+
+// the surface is in the upper half of the frame (readPixels rows run bottom-up,
+// so the top of the image is the high-index end)
+function tally(f) {
+  const { buf, bw, bh } = f;
+  let sky = 0, water = 0, n = 0;
+  for (let y = (bh >> 1); y < bh; y++) for (let x = 0; x < bw; x++) {
+    const o = (y * bw + x) * 4, R = buf[o], G = buf[o + 1], B = buf[o + 2];
+    n++;
+    // the sky pass writes env.sky unlit: (255,20,20) for the loud red above
+    if (R > 180 && G < 90 && B < 90) sky++;
+    // the surface quad is the water texture under the underwater light: blue over red
+    if (B > R + 20 && B > 60) water++;
+  }
+  return { sky, water, n };
+}
+
+r.render(world, cam, env, null);
+const a = grab(), ta = tally(a);
+H.check("the surface is drawn over the sky from below",
+  ta.water > ta.n * 0.4 && ta.sky < ta.n * 0.4,
+  "of " + ta.n + " pixels in the upper half: " + ta.water + " surface (" +
+  (100 * ta.water / ta.n).toFixed(1) + "%), " + ta.sky + " bare sky (" +
+  (100 * ta.sky / ta.n).toFixed(1) + "%)");
+
+// A flat blue fill would pass a colour count, so check the surface actually
+// carries the water texture: the tiles are lit per vertex and the texture has
+// eleven shades in it, which a fog wash does not produce.
+const gl = r.gl;
+const seen = new Set();
+for (let i = 0; i < a.buf.length; i += 4 * 7)
+  seen.add((a.buf[i] >> 3) + "," + (a.buf[i + 1] >> 3) + "," + (a.buf[i + 2] >> 3));
+H.check("the surface from below carries the water texture, not a flat wash",
+  seen.size >= 40, seen.size + " distinct colours in the frame");
+
+// and it is still there well under the surface, not just at the near plane
+const deep = { proj, view: MC.mat.mul(MC.mat.mul(MC.mat.rotX(-pitch), MC.mat.rotY(-yaw)),
+                                        MC.mat.translate(-cx, -(best.top - 6.0), -cz)), pos: [cx, best.top - 6.0, cz] };
+r.render(world, deep, env, null);
+const td = tally(grab());
+H.check("the surface is still drawn 6 blocks down",
+  td.water > td.n * 0.4 && td.sky < td.n * 0.4,
+  td.water + " surface of " + td.n + " upper-half pixels (" + (100 * td.water / td.n).toFixed(1) +
+  "%), " + td.sky + " bare sky (" + (100 * td.sky / td.n).toFixed(1) + "%)");
+
+// and the surface is still only one quad when you look down at it from above
+const cam2 = { proj, view: MC.mat.mul(MC.mat.mul(MC.mat.rotX(0.9), MC.mat.rotY(-yaw)), MC.mat.translate(-cx, -(best.top + 2.2), -cz)), pos: [cx, best.top + 2.2, cz] };
+r.render(world, cam2, env, null);
+const c2 = tally(grab());
+H.check("from above the surface is still there", c2.water > c2.n * 0.4,
+  c2.water + " of " + c2.n + " upper-half pixels (" + (100 * c2.water / c2.n).toFixed(1) + "%)");
+
+H.done();
+</script></body></html>

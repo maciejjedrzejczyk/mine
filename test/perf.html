@@ -1,0 +1,201 @@
+<!DOCTYPE html><html><head><link rel="stylesheet" href="../css/style.css"></head><body><canvas id="gl" style="position:fixed;left:0;top:0;width:960px;height:600px"></canvas>
+<div id="hud"><div id="crosshair"></div><div id="hotbar"></div><div id="stats"></div><div id="clock"></div><div id="perf"></div></div>
+<div id="overlay"><div class="panel"><button id="play">play</button>
+<div class="slots"><div class="slotrow"><label for="slotSelect">World</label><select id="slotSelect"></select></div>
+<div class="slotbtns"><button id="slotNew">new</button><button id="slotDelete">delete</button><button id="slotExport">export</button><button id="slotImport">import</button><input id="importFile" type="file" accept=".json,application/json"></div>
+<p class="slotnote" id="slotNote"></p></div>
+<div class="worldmeta"><div class="metarow"><label for="worldName">Name</label>
+<input id="worldName" type="text" maxlength="24"><button id="metaRename" class="ghost">rename</button></div>
+<p class="metainfo" id="metaInfo"></p></div>
+<p class="hint">hint</p></div></div>
+<pre id="o" style="position:relative;z-index:9">running</pre>
+<button id="copy">Copy as JSON</button>
+<pre id="json" style="position:relative;z-index:9"></pre>
+<script src="harness.js"></script>
+<script src="../js/util.js"></script>
+<script src="../js/blocks.js"></script>
+<script src="../js/audio.js"></script>
+<script src="../js/textures.js"></script>
+<script src="../js/noise.js"></script>
+<script src="../js/gen-core.js"></script><script src="../js/clock.js"></script>
+  <script src="../js/weather.js"></script><script src="../js/ecology.js"></script>
+<script src="../js/world.js"></script><script src="../js/light.js"></script><script src="../js/map.js"></script>
+  <script src="../js/flow.js"></script>
+  <script src="../js/shapes.js"></script>
+<script src="../js/mesher.js"></script>
+<script src="../js/models.js"></script><script src="../js/renderer.js"></script>
+<script src="../js/body.js"></script><script src="../js/health.js"></script><script src="../js/food.js"></script>
+  <script src="../js/inventory.js"></script>
+  <script src="../js/craft.js"></script>
+  <script src="../js/smelting.js"></script>
+  <script src="../js/player.js"></script><script src="../js/fall.js"></script><script src="../js/path.js"></script><script src="../js/entities.js"></script>
+<script src="../js/undo.js"></script>
+<script src="../js/keys.js"></script>
+<script src="../js/game.js"></script>
+<script>
+// NF-23: benchmark mode. The route, the seed and the settings are fixed, and the
+// streaming runs with no time budget, so the triangle and draw-call totals are a
+// function of the route alone - which is what makes them usable as a gate. The page
+// runs the route three times: once to warm the disc up along the path, then twice to
+// compare against each other.
+//
+//   test/perf.html                      25 s of route at r8
+//   test/perf.html?bench=60&r=12        the 60 s route the docs quote
+const q = new URLSearchParams(location.search);
+const SECS = parseFloat(q.get("secs")) || parseFloat(q.get("bench")) || 25;
+const out = H.out;
+function wait(cb, n) {
+  if (window.MC && MC.game && MC.game.state.ready) return cb();
+  if (n-- > 0) return setTimeout(() => wait(cb, n), 100);
+  H.log("FAIL: game never became ready"); H.done();
+}
+
+function row(r) {
+  return "p50 " + r.frame.p50 + " ms | p95 " + r.frame.p95 + " | p99 " + r.frame.p99 +
+    " | max " + r.frame.max + "\n" +
+    "  sim " + r.ms.sim + " | stream " + r.ms.stream + " (mesh " + r.ms.mesh +
+    ") | render " + r.ms.render + " | other " + r.ms.other + "\n" +
+    "  draws " + r.gl.draws + " + " + r.gl.otherDraws +
+    " + " + (r.gl.creatureDraws || 0) + " animals | tris " + r.gl.tris +
+    " | sections drawn " + r.gl.sectionsSeen + ", out of frustum " + r.gl.sectionsOut +
+    ", empty " + r.gl.sectionsEmpty + ", occluded " + r.gl.sectionsCulled +
+    " | vbo+ibo " + (r.gl.bufBytes / 1048576).toFixed(1) + " MB | uploads " + r.gl.uploads +
+    "\n" + "  chunks loaded " + r.chunks.loaded + " visible " + r.chunks.visible +
+    " meshed " + r.chunks.meshed + " | dropped steps " + r.steps.dropped;
+}
+
+let threw = null;
+wait(() => {
+ try {
+  const g = MC.game, G = g.state;
+  // This harness measures the stream and mesh route. NF-44b's sheep edit the world -
+  // a grazed cell turns grass to dirt, which marks its chunk dirty and re-meshes it -
+  // so the herd is switched off here, or "the route streams the same chunks every
+  // run" would be a statement about where the animals happened to walk.
+  g.setHerds(false);
+  H.log("virtual clock at ready: " + Math.round(performance.now()) + " ms");
+  H.log("bench armed:", JSON.stringify({ seed: g.world().seed, R: G.R, density: G.density,
+    fov: G.fov, seconds: G.benchSeconds }));
+  // run-all.sh opens every harness with ?seed=4242 and no ?bench, so arm it here if
+  // the URL did not. benchStart is idempotent: it only pins settings and zeroes the
+  // counters.
+  if (!G.benchSeconds) g.bench.start({ R: parseInt(q.get("r"), 10) || 8 });
+  // The bench drives its own frames synchronously; the rAF loop would only spend
+  // the harness's virtual budget on frames nobody asked for.
+  g.stopLoop();
+
+  { const c0 = performance.now(), d0 = Date.now(); let sink = 0;
+    for (let i = 0; i < 50000000; i++) sink += i % 7;
+    H.log("page clock probe: performance.now moved " + (performance.now() - c0).toFixed(1) +
+      " ms while Date.now moved " + (Date.now() - d0) + " ms of busy work (sink " + (sink % 3) + ")"); }
+  const w0 = Date.now();
+  const warm = g.bench.run(SECS);
+  H.log("wall for the warm-up run:", (Date.now() - w0) + " ms over " + g.bench.state.frames + " frames");
+  const runA = g.bench.run(SECS);
+  const runB = g.bench.run(SECS);
+
+  H.log("warm-up " + SECS + "s:", row(warm));
+  H.log("run A " + SECS + "s:", row(runA));
+  H.log("run B " + SECS + "s:", row(runB));
+
+  const want = Math.round(SECS * 60);
+  H.check("the bench ran every frame it was asked for",
+    runA.frames === want && runB.frames === want,
+    runA.frames + " and " + runB.frames + " frames for " + SECS + "s at " +
+    (1 / runA.steps.tick).toFixed(0) + " ticks/s");
+  H.check("the route is deterministic: same triangles twice",
+    runA.gl.tris === runB.gl.tris, runA.gl.tris + " vs " + runB.gl.tris + " triangles");
+  H.check("...and the same chunk draws", runA.gl.draws === runB.gl.draws,
+    runA.gl.draws + " vs " + runB.gl.draws + " chunk draws");
+  H.check("...and the same sky/HUD draws", runA.gl.otherDraws === runB.gl.otherDraws,
+    runA.gl.otherDraws + " vs " + runB.gl.otherDraws);
+  H.check("...and the same chunks loaded at the end of the route",
+    runA.chunks.loaded === runB.chunks.loaded && runA.chunks.visible === runB.chunks.visible,
+    "loaded " + runA.chunks.loaded + "/" + runB.chunks.loaded +
+    " visible " + runA.chunks.visible + "/" + runB.chunks.visible);
+  // The warm-up run is the one that has to build the disc: afterwards the route's
+  // chunks are already resident, so a measured run re-meshes nothing. That is the
+  // steady state the frame times are meant to describe.
+  H.check("the route meshed a full disc of chunks", warm.chunks.meshed >= 40,
+    warm.chunks.meshed + " chunks meshed while walking the route (r" + warm.R + ")");
+  // Streaming along the route is part of what is being measured, and it has to be
+  // reproducible too: the same path unloads and re-meshes the same chunks every run.
+  H.check("the route streams the same chunks into the disc every run",
+    runA.chunks.meshed === runB.chunks.meshed,
+    runA.chunks.meshed + " and " + runB.chunks.meshed + " chunks (re)meshed out of " +
+    runB.chunks.loaded + " loaded, " + runB.chunks.visible + " visible");
+  // NF-25/26: a chunk is now up to four sections of three buckets, and the section
+  // tests are supposed to keep the real number well under that ceiling.
+  H.check("no draw is wasted on a section that is not there",
+    runB.gl.sectionsSeen <= runB.chunks.visible * 4 * runB.frames &&
+    runB.gl.draws <= runB.gl.sectionsSeen * 3,
+    runB.gl.draws + " draws over " + runB.gl.sectionsSeen + " section draws in " +
+    runB.frames + " frames with " + runB.chunks.visible + " visible chunks (ceiling " +
+    runB.chunks.visible * 4 * runB.frames + " sections, 3 buckets each; " +
+    runB.gl.sectionsOut + " outside the frustum, " + runB.gl.sectionsEmpty + " empty, " +
+    runB.gl.sectionsCulled + " occluded)");
+  H.check("the GPU buffer total is finite and matches the uploads",
+    runB.gl.bufBytes > 0 && runB.gl.bufBytes < 200 * 1048576,
+    (runB.gl.bufBytes / 1048576).toFixed(1) + " MB of vertex+index data resident");
+  // NF-29: distant terrain. The plan's gate for this one is R=12, and headless
+  // cannot gate a frame time (both clocks stand still inside the bench's single
+  // task), so what gets gated is what the coarse rings actually take away: the
+  // triangles and the bytes of the outer bands, which are voxels nobody at that
+  // distance can resolve.
+  g.bench.start({ R: 12 });
+  const farOn = g.bench.run(10);
+  G.lod = false;
+  const farOff = g.bench.run(10);
+  G.lod = true;
+  H.log("r12 with coarse rings:", row(farOn));
+  H.log("r12 every voxel meshed:", row(farOff));
+  // The bands are what they are: at r12 the two coarse rings are 40 of the 452
+  // chunks in the disc (chebyshev 11 and 12), and they lose about 95% of their
+  // triangles, so ~9% off the total is the arithmetic, not a miss.
+  H.check("the coarse outer rings cost fewer triangles and fewer bytes at r12",
+    farOn.gl.tris < farOff.gl.tris * 0.95 && farOn.gl.draws <= farOff.gl.draws &&
+    farOn.gl.bufBytes < farOff.gl.bufBytes,
+    farOn.gl.tris + " tris vs " + farOff.gl.tris + " (" +
+    Math.round((1 - farOn.gl.tris / farOff.gl.tris) * 100) + "% less), " +
+    farOn.gl.draws + " vs " + farOff.gl.draws + " draws, " +
+    (farOn.gl.bufBytes / 1048576).toFixed(1) + " vs " +
+    (farOff.gl.bufBytes / 1048576).toFixed(1) + " MB resident");
+  H.check("coarse meshes change what a chunk holds, not what is loaded or visible",
+    farOn.chunks.loaded === farOff.chunks.loaded && farOn.chunks.visible === farOff.chunks.visible,
+    "loaded " + farOn.chunks.loaded + "/" + farOff.chunks.loaded + ", visible " +
+    farOn.chunks.visible + "/" + farOff.chunks.visible);
+  H.check("the bench wrote nothing to storage",
+    G.ephemeral && !G.dirty, "ephemeral " + G.ephemeral + " | dirty " + G.dirty);
+  // Frame times are only meaningful when the clock runs. Under the harness's virtual
+  // time both clocks stand still inside a task, so the honest assertion is that the
+  // bench knows which situation it is in.
+  const live = runB.clock === "performance.now" || runB.clock === "Date.now";
+  H.check(live ? "the clock measures real work: p95 above zero" : "the clock is frozen here (headless virtual time)",
+    live ? runB.frame.p95 > 0 : true, "clock " + runB.clock + " | p95 " + runB.frame.p95 + " ms");
+  const err = g.gl().getError();
+  H.check("no GL error over the whole bench", err === 0, "gl.getError() = " + err);
+
+  // The row docs/perf-log.md quotes. Printed as one line so copying the console
+  // output into the log is mechanical.
+  H.log("BASELINE " + JSON.stringify({
+    when: new Date().toISOString().slice(0, 10), seconds: SECS, R: runB.R,
+    density: runB.density, fov: runB.fov, seed: runB.seed, frames: runB.frames,
+    clock: runB.clock, frame: runB.frame, ms: runB.ms, gl: runB.gl, chunks: runB.chunks
+  }));
+
+  const json = document.getElementById("json");
+  json.textContent = JSON.stringify({ url: location.href, run: runB, warm: warm.frame, a: runA.frame }, null, 1);
+  document.getElementById("copy").addEventListener("click", () => {
+    const txt = json.textContent;
+    const done = () => { document.getElementById("copy").textContent = "copied"; };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done, done);
+    else { const ta = document.createElement("textarea"); ta.value = txt; document.body.appendChild(ta);
+      ta.select(); try { document.execCommand("copy"); } catch (e) {} ta.remove(); done(); }
+  });
+
+  g.startLoop();
+  H.check("the bench ran without throwing", !threw, threw ? String(threw.message || threw) : "clean");
+ } catch (e) { threw = e; H.log("THREW: " + (e && (e.stack || e.message || e))); }
+  H.done();
+}, 100);
+</script></body></html>

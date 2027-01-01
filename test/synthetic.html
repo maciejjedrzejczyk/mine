@@ -1,0 +1,52 @@
+<!DOCTYPE html><html><body style="margin:0;background:#111">
+<canvas id="a" width="440" height="220"></canvas>
+<canvas id="b" width="440" height="220"></canvas>
+<canvas id="c" width="440" height="220"></canvas>
+<canvas id="d" width="440" height="220"></canvas>
+<script src="../js/util.js"></script>
+<script src="../js/blocks.js"></script>
+<script src="../js/audio.js"></script>
+<script src="../js/textures.js"></script>
+<script src="../js/noise.js"></script>
+<script src="../js/gen-core.js"></script><script src="../js/clock.js"></script>
+  <script src="../js/weather.js"></script><script src="../js/ecology.js"></script>
+<script src="../js/world.js"></script><script src="../js/light.js"></script><script src="../js/shapes.js"></script>
+<script src="../js/mesher.js"></script>
+<script src="../js/models.js"></script><script src="../js/renderer.js"></script>
+<script>
+MC.textures.build();
+const w = new MC.World(1);
+const D = MC.DIMS;
+// the scene covers whatever the world actually loaded (a finite map today, a
+// streaming disc tomorrow), so the harness never writes into ungenerated chunks
+let X0 = Infinity, X1 = -Infinity, Z0 = Infinity, Z1 = -Infinity;
+for (const c of w.active) {
+  X0 = Math.min(X0, c.cx * D.CS); X1 = Math.max(X1, c.cx * D.CS + D.CS - 1);
+  Z0 = Math.min(Z0, c.cz * D.CS); Z1 = Math.max(Z1, c.cz * D.CS + D.CS - 1);
+}
+for (const c of w.active) w.fillChunk(c.cx, c.cz, 0);
+const B = MC.BY_NAME;
+for (let z = Z0; z <= Z1; z++) for (let x = X0; x <= X1; x++) for (let y = 0; y <= 2; y++)
+  w.setRaw(x, y, z, y === 2 ? B.Grass : B.Stone);
+for (let y = 3; y <= 5; y++) for (let z = Z0 + 8; z <= Z0 + 10; z++) for (let x = X0 + 8; x <= X0 + 10; x++) w.setRaw(x, y, z, B.Brick);
+w.setRaw(X0 + 12, 3, Z0 + 8, B.Glass);
+w.setRaw(X0 + 12, 4, Z0 + 8, B.Glass);
+for (let z = Z0 + 20; z < Z0 + 30; z++) for (let x = X0 + 20; x < X0 + 30; x++) { w.setRaw(x, 2, z, B.Sand); for (let y = 3; y < 8; y++) w.setRaw(x, y, z, B.Water); }
+const day = { sky: [0.53, 0.72, 0.92], light: [1, 0.98, 0.94], fogNear: 200, fogFar: 400 };
+const views = [
+  { id: "a", x: X0 + 12, y: 30, z: Z0 + 12, pitch: -1.55, yaw: 0, env: day },
+  { id: "b", x: X0 + 2, y: 9, z: Z0 + 2, pitch: -0.45, yaw: -2.4, env: day },
+  { id: "c", x: X0 + 25, y: 12, z: Z0 + 25, pitch: -0.6, yaw: 0.8, env: day },
+  { id: "d", x: X0 + 12, y: 60, z: Z0 + 12, pitch: -1.55, yaw: 0, env: day }
+];
+for (const v of views) {
+  v.cv = document.getElementById(v.id);
+  v.r = new MC.Renderer(v.cv);
+  v.r.tex = MC.textures.glTexture(v.r.gl);
+  v.world = { active: w.active.map(c => ({ cx: c.cx, cz: c.cz, meshes: { op: null, wa: null, gl: null } })) };
+  for (const c of v.world.active) v.r.upload(c, MC.mesh.build(w, c.cx, c.cz));
+  const proj = MC.mat.perspective(1.15, v.cv.width / v.cv.height, 0.06, 400);
+  const vw = MC.mat.mul(MC.mat.mul(MC.mat.rotX(-v.pitch), MC.mat.rotY(-v.yaw)), MC.mat.translate(-v.x, -v.y, -v.z));
+  v.r.render(v.world, { proj, view: vw, pos: [v.x, v.y, v.z] }, v.env, null);
+}
+</script></body></html>
